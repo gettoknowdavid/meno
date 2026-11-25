@@ -102,8 +102,18 @@ class LiveSessionShellState extends State<LiveSessionShell>
       return const SizedBox.shrink();
     }
 
+    // Back never leaves the app from here: the room is a destination the rest
+    // of the app pushed, so a pop is a return to whatever is underneath, and a
+    // room that arrived without one (a PiP expansion, a recovery) still has
+    // Home to go to. Refusing the pop and navigating is what makes those two
+    // cases one: with `canPop` true on a root route the framework closes the
+    // activity before this callback can navigate.
     return PopScope(
-      onPopInvokedWithResult: (_, _) => context.go(MRoutes.home),
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        context.go(MRoutes.home);
+      },
       child: Scaffold(
         appBar: _AppBar(
           controller: controller,

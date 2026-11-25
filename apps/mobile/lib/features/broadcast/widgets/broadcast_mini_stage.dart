@@ -8,8 +8,12 @@ import 'package:meno_mobile/features/broadcast/model/_model.dart';
 /// A Picture-in-Picture window is a status surface. It has no tabs, no chat and
 /// no roster, and it takes no touches — the two window buttons are the only
 /// actions. So this widget is the "listening card" reduced to a 16:9 frame:
-/// cover, title, the live badge and clock, who the account is in the room, and
-/// whether it is muted.
+/// cover, title, the live badge and clock, and who the account is in the room.
+///
+/// The microphone is deliberately not repeated here: the window's own mute
+/// button already says whether this account is publishing, and the in-app
+/// control does the same, so a chip in the middle of the card is the same fact
+/// said twice.
 ///
 /// # Why listenables, not values
 ///
@@ -27,12 +31,7 @@ import 'package:meno_mobile/features/broadcast/model/_model.dart';
 /// the cover's scrim.
 class BroadcastMiniStage extends StatelessWidget {
   /// Creates the window's content.
-  const new({
-    required this.snapshot,
-    required this.elapsed,
-    required this.microphoneEnabled,
-    super.key,
-  });
+  const new({required this.snapshot, required this.elapsed, super.key});
 
   /// The room's one authoritative view: broadcast, phase, and what this
   /// account may do.
@@ -40,9 +39,6 @@ class BroadcastMiniStage extends StatelessWidget {
 
   /// The session's clock, as `HH:MM:SS`.
   final ValueListenable<String> elapsed;
-
-  /// Whether this account's microphone is publishing.
-  final ValueListenable<bool> microphoneEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -126,12 +122,6 @@ class BroadcastMiniStage extends StatelessWidget {
                         ],
                       ),
                     ),
-                    if (live.canPublish)
-                      ValueListenableBuilder<bool>(
-                        valueListenable: microphoneEnabled,
-                        builder: (context, enabled, _) =>
-                            enabled ? const SizedBox.shrink() : const _Muted(),
-                      ),
                   ],
                 ),
               ),
@@ -198,34 +188,6 @@ class _LiveBadge extends StatelessWidget {
           fontSize: 9,
           fontWeight: FontWeight.w700,
           letterSpacing: 0.6,
-        ),
-      ),
-    );
-  }
-}
-
-/// The muted state: what the room's red microphone says, in text.
-///
-/// Deliberately not an icon: the window's typography is fixed here, and a
-/// glyph that depends on a font asset is one more thing that can fail to load
-/// in a surface nobody can troubleshoot from inside the app.
-class _Muted extends StatelessWidget {
-  const new();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: Colors.red,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: const Text(
-        'Muted',
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
         ),
       ),
     );

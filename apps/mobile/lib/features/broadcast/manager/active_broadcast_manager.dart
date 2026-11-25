@@ -208,6 +208,7 @@ final class ActiveBroadcastManager implements Disposable {
     required this._logger,
     this.endedBroadcasts,
     this.reconnectBudget = const Duration(seconds: 10),
+    this.recoveryRetryDelay = const Duration(seconds: 2),
   }) {
     join = .createAsyncNoResult<LiveEnterRequest>((request) async {
       await enter(request);
@@ -234,6 +235,14 @@ final class ActiveBroadcastManager implements Disposable {
   /// The SDK owns the first reconnect attempt; past this budget its old media
   /// token is stale, so a new one is minted rather than reused (audit H07).
   final Duration reconnectBudget;
+
+  /// How long a recovery waits before asking the API a second time.
+  ///
+  /// A launch asks while the network, the socket and the token renewal are all
+  /// still settling, so the first refusal is often a passing one. Asking once
+  /// more is what makes a restart come back to its room instead of waiting for
+  /// the *next* restart; a refusal that will not pass is never retried.
+  final Duration recoveryRetryDelay;
 
   /// The one authoritative view of the live broadcast.
   final snapshot = ValueNotifier<LiveSnapshot>(LiveSnapshot.idle());
@@ -321,25 +330,41 @@ final class ActiveBroadcastManager implements Disposable {
 
   /// Puts a recovered session back, if there is one and nothing newer is open.
   ///
-  /// Runs inside the queue and calls the *private* entry rather than [enter]:
-  /// entering through the queued method from inside a queued job would wait on
-  /// itself (D-4).
-  Future<void> recover() => _enqueue(() async {
+  /// The entry itself runs inside the queue and calls the *private* entry
+  /// rather than [enter]: entering through the queued method from inside a
+  /// queued job would wait on itself (D-4).
+  ///
+  /// A refusal that could pass — the app has only just started and the request
+  /// may have gone out before the connection or the credential was ready — is
+  /// tried once more after [recoveryRetryDelay]. The wait is outside the queue,
+  /// so a person who is already tapping something is not held behind it.
+  Future<void> recover() async {
+    final first = await _enqueue(_recoverOnce);
+    if (first == null || first.isEntered || _exiting) return;
+    if (first.failure?.retryable != true) return;
+
+    await Future<void>.delayed(recoveryRetryDelay);
     if (_exiting) return;
+    await _enqueue(_recoverOnce);
+  }
+
+  /// One recovery attempt, or null when there is nothing to recover.
+  Future<EnterResult?> _recoverOnce() async {
+    if (_exiting) return null;
 
     final intent = _store.read();
-    if (intent == null) return;
+    if (intent == null) return null;
 
     // Recovery never replaces a newer session.
-    if (_session != null) return;
+    if (_session != null) return null;
 
-    await _enter(
+    return await _enter(
       LiveEnterRequest(
         broadcastId: intent.broadcastId,
         mode: LiveEnterMode.resume,
       ),
     );
-  });
+  }
 
   /// Ends or leaves the room the account is in.
   ///
@@ -499,8 +524,12 @@ final class ActiveBroadcastManager implements Disposable {
       // the next launch either: the broadcast ended while the app was away, or
       // this account is no longer part of it. Forgetting the record is what
       // stops every start from asking the same question again. A failure that
-      // could work later keeps its record, so the next launch tries again.
-      if (request.isRecovery && !failure.retryable) {
+      // could work later keeps its record, so the next launch tries again —
+      // and a rejected credential is one of those: it says the token was not
+      // usable at this moment, not that the room is gone.
+      if (request.isRecovery &&
+          !failure.retryable &&
+          !_isCredentialRefusal(error)) {
         await _quietly(
           _store.clear,
           'clearing a recovery record that cannot be used',
@@ -760,6 +789,15 @@ final class ActiveBroadcastManager implements Disposable {
       );
     }
   }
+
+  /// Whether the failure is this launch's credential rather than the room.
+  ///
+  /// A 401 is what a recovery can present while the session is still being
+  /// renewed, so the record outlives it and the next launch asks again with a
+  /// working token. Everything else refused outright is about the broadcast or
+  /// this account's standing in it, and would be refused again.
+  bool _isCredentialRefusal(Object error) =>
+      error is MenoException && error.code == MenoErrorCode.unauthorized;
 
   /// A reason worth carrying, or null for the API's `none`.
   EndReason? _realReason(Broadcast summary) =>

@@ -127,6 +127,9 @@ final class _FakeGateway implements LiveGateway {
   Completer<BroadcastSession>? holdNextEnter;
   bool failEnd = false;
   bool failEnter = false;
+
+  /// Fails exactly the next entry, the way a launch can lose one request.
+  bool failEnterOnce = false;
   bool canPublish = true;
   String creatorId = _viewer;
   MenoException? enterError;
@@ -139,6 +142,10 @@ final class _FakeGateway implements LiveGateway {
     enterCalls++;
     final error = enterError;
     if (error != null) throw error;
+    if (failEnterOnce) {
+      failEnterOnce = false;
+      throw const NetworkException(message: 'the connection dropped');
+    }
     if (failEnter) throw StateError('the API is unreachable');
     final held = holdNextEnter;
     if (held != null) {
@@ -195,6 +202,7 @@ void main() {
       gateway: gateway,
       store: store,
       logger: MockMenoLogger(),
+      recoveryRetryDelay: const Duration(milliseconds: 10),
       createSession: ({required session, required exitOnServer}) {
         final room = _FakeRoom()..failConnect = failRooms;
         rooms.add(room);
@@ -293,6 +301,32 @@ void main() {
     expect(manager.snapshot.value.phase, LivePhase.live);
     // Published only once the room is actually live: the app navigates on it.
     expect(manager.recovery.value?.getOrNull, _broadcastId);
+  });
+
+  test('a recovery that was refused for a passing reason asks again', () async {
+    await store.save(_details());
+    gateway.failEnterOnce = true;
+
+    await manager.recover();
+
+    expect(gateway.enterCalls, 2);
+    expect(manager.snapshot.value.phase, LivePhase.live);
+    expect(manager.recovery.value?.getOrNull, _broadcastId);
+  });
+
+  test('a recovery refused over the credential keeps the record', () async {
+    await store.save(_details());
+    gateway.enterError = const UnauthenticatedException(
+      message: 'the access token had expired',
+    );
+
+    await manager.recover();
+
+    expect(manager.snapshot.value.phase, LivePhase.failed);
+    expect(manager.recovery.value, isNull);
+    // The room is still there; the token was the problem. The next launch (or
+    // a retry once the session is renewed) may still get in.
+    expect(store.read()?.broadcastId.getOrNull, _broadcastId);
   });
 
   test('a recovery the server refuses is not asked for again', () async {

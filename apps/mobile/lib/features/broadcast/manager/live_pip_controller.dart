@@ -142,11 +142,8 @@ final class LivePipController implements LivePip {
 
       final armed = await _pip.arm(
         PipContent.widget(
-          (context) => BroadcastMiniStage(
-            snapshot: _snapshot,
-            elapsed: elapsed,
-            microphoneEnabled: microphoneEnabled,
-          ),
+          (context) =>
+              BroadcastMiniStage(snapshot: _snapshot, elapsed: elapsed),
         ),
         options: _options(),
       );

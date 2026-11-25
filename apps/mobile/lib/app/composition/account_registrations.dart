@@ -450,19 +450,26 @@ Future<void> registerAccountScope(
       // Expanding the window is the system bringing the app back. The room is
       // normally still the screen underneath, but a reconnect or a dismissal
       // can leave the app elsewhere, and the window promised the broadcast.
+      //
+      // The room is *pushed*, never `go`-ed to: the window is not a new root,
+      // it is a return. Replacing the stack with the room left it as the only
+      // route, so the next Back closed the activity instead of going Home.
       onReturned: () {
         if (!live.hasSession || !di.isRegistered<GoRouter>()) return;
         final router = di<GoRouter>();
-        if (router.state.uri.path == MRoutes.liveBroadcast) return;
-        router.go(MRoutes.liveBroadcast);
+        // Already in the room (or on its way in): the tab that was in front
+        // is the one to come back to, not a second copy of the room's first.
+        if (MRoutes.isInLiveSession(router.state.uri.path)) return;
+        unawaited(router.push<void>(MRoutes.liveBroadcast));
       },
     ),
   );
   scope.registerSingleton<ActiveBroadcastManager>(live);
 
-  // A process that died inside a room comes back to it. Queued behind nothing
-  // else yet, and refused once an account exit has begun.
-  unawaited(di<ActiveBroadcastManager>().recover());
+  // Recovery is *not* started here. This function runs before the account is
+  // published ready and before its credential is written back to the vault, so
+  // a request made from it can go out with the previous launch's token. The
+  // account subtree starts it once, on its first frame; see `AccountGate`.
 }
 
 /// The room transport one session opens.
