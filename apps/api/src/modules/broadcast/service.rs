@@ -38,7 +38,7 @@ use super::model::{
     NewBroadcast, ParticipantRole, UserSummary, now,
 };
 use super::notices::BroadcastNotices;
-use super::repository::{BroadcastFilter, BroadcastRepo, ParticipantFilter};
+use super::repository::{BookmarkFilter, BroadcastFilter, BroadcastRepo, ParticipantFilter};
 use super::rooms::BroadcastRooms;
 use super::storage::BroadcastStorage;
 use crate::infrastructure::ws::model::GracePeriodConfig;
@@ -158,6 +158,21 @@ impl BroadcastService {
             return Err(error::already_live_elsewhere());
         }
 
+        // One open schedule per account at a time. Checked here rather than in the
+        // client: the dialog that picks the time is only one of the ways a row can be
+        // scheduled, and a client-side rule would still let a retry through. The slot is
+        // freed by cancelling the schedule or by ending the broadcast after going live —
+        // not by its start time passing.
+        if request.start_time.is_some()
+            && self
+                .repo
+                .find_open_scheduled_by_creator(creator.id, None)
+                .await?
+                .is_some()
+        {
+            return Err(error::already_scheduled());
+        }
+
         if let Some(zone) = request.time_zone.as_deref() {
             check_time_zone(zone)?;
         }
@@ -235,44 +250,104 @@ impl BroadcastService {
             })
             .await?;
 
-        // One query for every creator in the page, not one per row (§9.4).
-        let creators = self
-            .repo
-            .find_users(&rows.iter().map(|row| row.creator_id).collect::<Vec<_>>())
-            .await?;
-        let by_id: std::collections::HashMap<Uuid, UserSummary> =
-            creators.into_iter().map(|user| (user.id, user)).collect();
+        let items = self.project_items(&rows.iter().collect::<Vec<_>>()).await?;
 
-        Ok(CursorPage::from_rows(
-            rows.iter()
-                .map(|row| BroadcastListItem {
-                    id: row.id,
-                    title: row.title.clone(),
-                    description: row.description.clone(),
-                    time_zone: row.time_zone.clone(),
-                    image_url: row.image_url.clone(),
-                    image_id: row.image_id.clone(),
-                    status: row.status,
-                    state: row.state(),
-                    created_at: row.created_at,
-                    start_time: row.start_time,
-                    end_time: row.end_time,
-                    total_participants: row.total_participants,
-                    creator_id: row.creator_id,
-                    creator_name: by_id
-                        .get(&row.creator_id)
-                        .map_or("Unknown".to_owned(), |user| user.full_name.clone()),
-                    creator_avatar_id: by_id
-                        .get(&row.creator_id)
-                        .and_then(|user| user.avatar_id.clone()),
-                    creator_avatar_url: by_id
-                        .get(&row.creator_id)
-                        .and_then(|user| user.avatar_url.clone()),
-                })
-                .collect::<Vec<_>>(),
-            query.limit(),
-            |item| Cursor::from_timestamp_id(item.created_at, item.id),
-        ))
+        Ok(CursorPage::from_rows(items, query.limit(), |item| {
+            Cursor::from_timestamp_id(item.created_at, item.id)
+        }))
+    }
+
+    /// `GET /broadcasts/bookmarks` — the caller's kept broadcasts.
+    ///
+    /// Ordered by when the account saved each one, not by when the broadcast was
+    /// created: this is a list of decisions the account made, and the newest
+    /// decision is the one somebody is looking for.
+    ///
+    /// # Errors
+    ///
+    /// [`MenoError::BadRequest`] with [`meno_core::ErrorCode::InvalidCursor`] when
+    /// `?cursor=` cannot be decoded — the same edge check every list makes, so no
+    /// `WHERE` clause is ever built from a string.
+    #[tracing::instrument(skip_all, fields(user_id = %viewer.id))]
+    pub async fn bookmarks(
+        &self,
+        query: &BroadcastQuery,
+        viewer: &UserSummary,
+    ) -> Result<CursorPage<BroadcastListItem>, MenoError> {
+        let limit = query.limit();
+        let mut rows = self
+            .repo
+            .list_bookmarks(BookmarkFilter {
+                user_id: viewer.id,
+                limit_plus_one: query.limit_plus_one(),
+                cursor: decode_cursor(query.cursor())?,
+            })
+            .await?;
+
+        let has_next_page = rows.len() > limit as usize;
+        if has_next_page {
+            rows.truncate(limit as usize);
+        }
+
+        // The cursor walks `(saved_at, broadcast_id)` — the index migration 0007
+        // created — and is only emitted when there is a page after this one.
+        let next_cursor = if has_next_page {
+            rows.last()
+                .map(|row| Cursor::from_timestamp_id(row.saved_at, row.broadcast.id))
+        } else {
+            None
+        };
+
+        let mut data = self
+            .project_items(&rows.iter().map(|row| &row.broadcast).collect::<Vec<_>>())
+            .await?;
+        for (item, row) in data.iter_mut().zip(&rows) {
+            item.saved_at = Some(row.saved_at);
+        }
+
+        Ok(CursorPage {
+            data,
+            next_cursor,
+            has_next_page,
+        })
+    }
+
+    /// `POST /broadcasts/{id}/bookmark` — keep a broadcast for later.
+    ///
+    /// Idempotent: keeping one that is already kept answers with the same record
+    /// rather than a conflict, because a star pressed twice is not a client bug.
+    ///
+    /// # Errors
+    ///
+    /// [`error::not_found`] when no live broadcast carries that id.
+    #[tracing::instrument(skip_all, fields(broadcast_id = %id, actor = %actor.id))]
+    pub async fn bookmark(
+        &self,
+        id: Uuid,
+        actor: &UserSummary,
+    ) -> Result<BroadcastResponse, MenoError> {
+        let row = self.require(id).await?;
+        self.repo.add_bookmark(actor.id, id).await?;
+
+        // Rendered after the write, so `isBookmarked` is read back from the
+        // table rather than asserted from what this flow thinks it did.
+        let viewer = self.viewer_for(&row, actor).await?;
+        self.render(row, None, Some(viewer)).await
+    }
+
+    /// `DELETE /broadcasts/{id}/bookmark` — forget one.
+    ///
+    /// Removing a bookmark that is not there is a success: the caller asked for
+    /// it to be gone and it is.
+    ///
+    /// # Errors
+    ///
+    /// [`error::not_found`] when no live broadcast carries that id.
+    #[tracing::instrument(skip_all, fields(broadcast_id = %id, actor = %actor.id))]
+    pub async fn remove_bookmark(&self, id: Uuid, actor: &UserSummary) -> Result<(), MenoError> {
+        self.require(id).await?;
+        self.repo.remove_bookmark(actor.id, id).await?;
+        Ok(())
     }
 
     /// `PATCH /broadcasts/{id}` — edit, as the creator.
@@ -294,6 +369,18 @@ impl BroadcastService {
         require_creator(&existing, actor)?;
         if existing.is_live() {
             return Err(error::broadcast_is_live());
+        }
+
+        // Rescheduling is held to the same one-at-a-time rule as creating, with this
+        // row excluded so an edit that keeps its own time is not a collision.
+        if request.start_time.is_some()
+            && self
+                .repo
+                .find_open_scheduled_by_creator(actor.id, Some(id))
+                .await?
+                .is_some()
+        {
+            return Err(error::already_scheduled());
         }
 
         if let Some(zone) = request.time_zone.as_deref() {
@@ -589,24 +676,10 @@ impl BroadcastService {
         let ended_at = now();
 
         // Who has to hear it, computed *before* the room is torn down and the roster
-        // closed: both of those erase the answer. Presence comes from the media server
-        // for the same reason the reaper reads it there — `left_at` is written by a
-        // client that leaves politely, and the one this list matters for never does.
-        // A media outage is not a reason to refuse the host's End, so it degrades to
-        // "the people we know about".
-        let cohosts = self.repo.list_cohosts(id).await.unwrap_or_default();
-        let present = self.media.room_participants(id).await.unwrap_or_default();
-        let mut recipients = vec![existing.creator_id];
-        for id in cohosts
-            .iter()
-            .filter(|cohost| cohost.is_current())
-            .map(|cohost| cohost.cohost_id)
-            .chain(present)
-        {
-            if !recipients.contains(&id) {
-                recipients.push(id);
-            }
-        }
+        // closed: both of those erase the answer. One helper for every room-wide
+        // announcement, so a participant who is on this application's roster but not on
+        // the media server's cannot be missed by one path and reached by another.
+        let recipients = self.room_recipients(&existing).await;
 
         let row = self
             .repo
@@ -965,6 +1038,34 @@ impl BroadcastService {
         })
     }
 
+    /// `GET /broadcasts/co-host-invitations` — the invitations this account can answer.
+    ///
+    /// Scoped to the caller: an account can read only the invitations addressed to it,
+    /// which is why the method takes no id. An invitation to a broadcast that has ended
+    /// or been deleted is omitted by the repository — there is nothing left to co-host.
+    ///
+    /// # Errors
+    ///
+    /// A repository failure.
+    #[tracing::instrument(skip_all, fields(actor = %actor.id))]
+    pub async fn pending_cohost_invitations(
+        &self,
+        actor: &UserSummary,
+    ) -> Result<Vec<super::dto::PendingCohostInvitationResponse>, MenoError> {
+        let rows = self.repo.list_pending_invitations(actor.id).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| super::dto::PendingCohostInvitationResponse {
+                id: row.id,
+                broadcast_id: row.broadcast_id,
+                broadcast_title: row.broadcast_title,
+                inviter_name: row.inviter_name,
+                status: row.status.as_str().to_owned(),
+                created_at: row.created_at,
+            })
+            .collect())
+    }
+
     /// `POST /broadcasts/{id}/cohosts/{invitationId}/accept` — the invitee's yes.
     ///
     /// Accepting into a live room also mints the cohost's publish token and sends it on
@@ -1285,6 +1386,52 @@ impl BroadcastService {
 
     // ── internals ─────────────────────────────────────────────────────────
 
+    /// A page of broadcasts as list items, with one query for every creator.
+    ///
+    /// One query per page rather than per row (§9.4). Shared by the feed and the
+    /// bookmarks page so the two cannot describe the same broadcast differently.
+    async fn project_items(
+        &self,
+        rows: &[&Broadcast],
+    ) -> Result<Vec<BroadcastListItem>, MenoError> {
+        let creators = self
+            .repo
+            .find_users(&rows.iter().map(|row| row.creator_id).collect::<Vec<_>>())
+            .await?;
+        let by_id: std::collections::HashMap<Uuid, UserSummary> =
+            creators.into_iter().map(|user| (user.id, user)).collect();
+
+        Ok(rows
+            .iter()
+            .map(|row| BroadcastListItem {
+                id: row.id,
+                title: row.title.clone(),
+                description: row.description.clone(),
+                time_zone: row.time_zone.clone(),
+                image_url: row.image_url.clone(),
+                image_id: row.image_id.clone(),
+                status: row.status,
+                state: row.state(),
+                created_at: row.created_at,
+                start_time: row.start_time,
+                end_time: row.end_time,
+                // Stated by the bookmarks page only; a feed row has no saved-at.
+                saved_at: None,
+                total_participants: row.total_participants,
+                creator_id: row.creator_id,
+                creator_name: by_id
+                    .get(&row.creator_id)
+                    .map_or("Unknown".to_owned(), |user| user.full_name.clone()),
+                creator_avatar_id: by_id
+                    .get(&row.creator_id)
+                    .and_then(|user| user.avatar_id.clone()),
+                creator_avatar_url: by_id
+                    .get(&row.creator_id)
+                    .and_then(|user| user.avatar_url.clone()),
+            })
+            .collect())
+    }
+
     /// The row, or [`error::not_found`].
     async fn require(&self, id: Uuid) -> Result<Broadcast, MenoError> {
         self.repo.find_by_id(id).await?.ok_or_else(error::not_found)
@@ -1333,11 +1480,10 @@ impl BroadcastService {
         Ok(Viewer {
             role,
             is_joined: participant.as_ref().is_some_and(|p| p.is_present()),
-            // Bookmarks live in `broadcast_bookmarks`, which this port does not read
-            // yet; reporting `false` would be a measurement, so it is reported as the
-            // absence of a fact the module does not have. See the module docs on what
-            // this port leaves out.
-            is_bookmarked: false,
+            // Read from `broadcast_bookmarks`, not inferred: a detail and a list
+            // have to agree about the same account's standing, and the table is the
+            // only thing that knows it.
+            is_bookmarked: self.repo.is_bookmarked(user.id, row.id).await?,
             live_participants_count: self.repo.live_participant_count(row.id).await?,
             time_remaining_seconds: None,
         })
@@ -1497,33 +1643,40 @@ impl BroadcastService {
         Ok(())
     }
 
-    /// Who is in `row`'s room: its creator, its current cohosts, and everybody the media
-    /// server reports.
+    /// Who is in `row`'s room: its creator, its current cohosts, everybody on this
+    /// application's own roster, and everybody the media server additionally reports.
+    ///
+    /// The roster is the important half. Until it was consulted, a listener who joined
+    /// over HTTP was a recipient only if LiveKit also knew them — so a participant whose
+    /// socket was connected but whose media client was not (a build without a room
+    /// server, a media outage, a test client) never heard that the broadcast ended. The
+    /// database is the source of truth for who joined; the media server is an extra
+    /// source for who is still there.
     ///
     /// The same audience the reaper computes for an end, and degraded the same way: a
-    /// media outage means "the people we know about", not a failed announcement.
+    /// media outage, or a roster read that fails, means "the people we know about", not
+    /// a failed announcement.
     async fn room_recipients(&self, row: &Broadcast) -> Vec<Uuid> {
         let mut recipients = vec![row.creator_id];
 
-        for id in self
+        let cohosts = self.repo.list_cohosts(row.id).await.unwrap_or_default();
+        let present = self
             .repo
-            .list_cohosts(row.id)
+            .present_participant_ids(row.id)
             .await
-            .unwrap_or_default()
-            .iter()
-            .filter(|cohost| cohost.is_current())
-            .map(|cohost| cohost.cohost_id)
-        {
-            if !recipients.contains(&id) {
-                recipients.push(id);
-            }
-        }
-
-        for id in self
+            .unwrap_or_default();
+        let media = self
             .media
             .room_participants(row.id)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+
+        for id in cohosts
+            .iter()
+            .filter(|cohost| cohost.is_current())
+            .map(|cohost| cohost.cohost_id)
+            .chain(present)
+            .chain(media)
         {
             if !recipients.contains(&id) {
                 recipients.push(id);

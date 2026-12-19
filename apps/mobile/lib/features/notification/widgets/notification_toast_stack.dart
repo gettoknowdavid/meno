@@ -132,6 +132,11 @@ class _ToastCard extends StatelessWidget {
         content?.cohostFullName ?? '',
         'added you as co-host',
       ),
+      NotificationType.scheduledBroadcast => (
+        content?.broadcastImageUrl,
+        content?.broadcastCreator ?? '',
+        'is starting soon: "${content?.broadcastTitle ?? ''}"',
+      ),
       _ => (null, '', ''),
     };
 
@@ -155,14 +160,14 @@ class _ToastCard extends StatelessWidget {
                     title,
                     style: textTheme.captionMedium,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: .ellipsis,
                   ),
                   MText(
                     subtitle,
                     style: textTheme.microRegular,
                     color: colors.onBackground.withValues(alpha: 0.6),
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: .ellipsis,
                   ),
                 ],
               ),

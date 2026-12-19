@@ -59,6 +59,33 @@ void main() {
     });
   });
 
+  group('accepted cohost session', () {
+    test('turns the returned token into a publishing room session', () {
+      final accepted = CohostSession(
+        user: Participant(
+          id: Id.fromString(inviteeId),
+          fullName: SingleLineString('Ada'),
+        ),
+        livekitToken: 'cohost-token',
+      );
+      final broadcast = Broadcast(
+        id: Id.fromString(broadcastId),
+        title: SingleLineString('Sunday live'),
+        state: .live,
+        status: .active,
+        participantRole: .listener,
+      );
+
+      final session = accepted.toBroadcastSession(broadcast);
+
+      expect(session.userId.getOrCrash, inviteeId);
+      expect(session.token, 'cohost-token');
+      expect(session.canPublish, isTrue);
+      expect(session.broadcast.participantRole, ParticipantRole.cohost);
+      expect(session.broadcast.id.getOrCrash, broadcastId);
+    });
+  });
+
   group('BroadcastHttpService co-host handshake', () {
     test('invites on the co-hosts path and reads the invitation', () async {
       final api = StubApi([
@@ -103,6 +130,21 @@ void main() {
         api.requests.single.path,
         '/broadcasts/$broadcastId/co-hosts/$invitationId/accept',
       );
+    });
+
+    test('removes a cohost with the removeFromRoom choice', () async {
+      final api = StubApi();
+      final http = BroadcastHttpService(stubClient(api));
+
+      await http.removeCohost(
+        Id.fromString(broadcastId),
+        Id.fromString(inviteeId),
+        removeFromRoom: false,
+      );
+
+      final request = api.requests.single;
+      expect(request.path, '/broadcasts/$broadcastId/cohosts/$inviteeId');
+      expect(request.data, {'removeFromRoom': false});
     });
 
     test('declines with the invitation id in the path', () async {

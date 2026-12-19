@@ -5,6 +5,7 @@ import 'package:flutter_it/flutter_it.dart';
 import 'package:meno_mobile/_core/_core.dart';
 import 'package:meno_mobile/_shared/services/room_transport.dart';
 import 'package:meno_mobile/features/auth/model/auth_context.dart';
+import 'package:meno_mobile/features/broadcast/manager/live_pip_controller.dart';
 import 'package:meno_mobile/features/broadcast/model/_model.dart';
 import 'package:meno_mobile/features/broadcast/services/broadcast_http_service.dart';
 import 'package:meno_mobile/features/broadcast/services/live_session_store.dart';
@@ -135,13 +136,13 @@ final class BroadcastLiveGateway implements LiveGateway {
       // `routes::broadcasts` leaves the token endpoint uncached.
       LiveEnterMode.host => await _http.goLive(
         request.broadcastId,
-        idempotencyKey: request.idempotencyKey
-            ?? _operationKey(request.broadcastId),
+        idempotencyKey:
+            request.idempotencyKey ?? _operationKey(request.broadcastId),
       ),
       LiveEnterMode.listen => await _http.join(
         request.broadcastId,
-        idempotencyKey: request.idempotencyKey
-            ?? _operationKey(request.broadcastId),
+        idempotencyKey:
+            request.idempotencyKey ?? _operationKey(request.broadcastId),
       ),
       LiveEnterMode.resume => await _http.resume(request.broadcastId),
     };
@@ -207,6 +208,7 @@ final class ActiveBroadcastManager implements Disposable {
     required this._logger,
     this.endedBroadcasts,
     this.reconnectBudget = const Duration(seconds: 10),
+    this.recoveryRetryDelay = const Duration(seconds: 2),
   }) {
     join = .createAsyncNoResult<LiveEnterRequest>((request) async {
       await enter(request);
@@ -234,6 +236,14 @@ final class ActiveBroadcastManager implements Disposable {
   /// token is stale, so a new one is minted rather than reused (audit H07).
   final Duration reconnectBudget;
 
+  /// How long a recovery waits before asking the API a second time.
+  ///
+  /// A launch asks while the network, the socket and the token renewal are all
+  /// still settling, so the first refusal is often a passing one. Asking once
+  /// more is what makes a restart come back to its room instead of waiting for
+  /// the *next* restart; a refusal that will not pass is never retried.
+  final Duration recoveryRetryDelay;
+
   /// The one authoritative view of the live broadcast.
   final snapshot = ValueNotifier<LiveSnapshot>(LiveSnapshot.idle());
 
@@ -247,6 +257,13 @@ final class ActiveBroadcastManager implements Disposable {
   final recovery = ValueNotifier<Id?>(null);
 
   ActiveBroadcastSession? _session;
+
+  /// The room's floating window, when this build has one.
+  ///
+  /// Attached by the composition root rather than injected through the
+  /// constructor: the window draws the manager's own snapshot, which does not
+  /// exist until the manager does. Null in every test that does not attach one.
+  LivePip? _pip;
 
   /// The request the last entry was made with, kept so a failed entry can be
   /// retried without the page guessing a mode.
@@ -267,6 +284,7 @@ final class ActiveBroadcastManager implements Disposable {
 
   /// The open session's room subscription, and the outage budget.
   StreamSubscription<RoomConnectionState>? _roomSubscription;
+  StreamSubscription<void>? _roleSubscription;
   Timer? _outage;
   StreamSubscription<EndedSignal>? _endedSubscription;
 
@@ -286,6 +304,11 @@ final class ActiveBroadcastManager implements Disposable {
 
   /// The user-facing end (creator) or leave (everyone else).
   late final Command<void, void> leaveOrEnd;
+
+  /// Attaches the floating window this room may use. Idempotent.
+  void attachPip(LivePip pip) {
+    _pip = pip;
+  }
 
   /// Whether a room is open right now.
   bool get hasSession => _session != null;
@@ -307,25 +330,41 @@ final class ActiveBroadcastManager implements Disposable {
 
   /// Puts a recovered session back, if there is one and nothing newer is open.
   ///
-  /// Runs inside the queue and calls the *private* entry rather than [enter]:
-  /// entering through the queued method from inside a queued job would wait on
-  /// itself (D-4).
-  Future<void> recover() => _enqueue(() async {
+  /// The entry itself runs inside the queue and calls the *private* entry
+  /// rather than [enter]: entering through the queued method from inside a
+  /// queued job would wait on itself (D-4).
+  ///
+  /// A refusal that could pass — the app has only just started and the request
+  /// may have gone out before the connection or the credential was ready — is
+  /// tried once more after [recoveryRetryDelay]. The wait is outside the queue,
+  /// so a person who is already tapping something is not held behind it.
+  Future<void> recover() async {
+    final first = await _enqueue(_recoverOnce);
+    if (first == null || first.isEntered || _exiting) return;
+    if (first.failure?.retryable != true) return;
+
+    await Future<void>.delayed(recoveryRetryDelay);
     if (_exiting) return;
+    await _enqueue(_recoverOnce);
+  }
+
+  /// One recovery attempt, or null when there is nothing to recover.
+  Future<EnterResult?> _recoverOnce() async {
+    if (_exiting) return null;
 
     final intent = _store.read();
-    if (intent == null) return;
+    if (intent == null) return null;
 
     // Recovery never replaces a newer session.
-    if (_session != null) return;
+    if (_session != null) return null;
 
-    await _enter(
+    return await _enter(
       LiveEnterRequest(
         broadcastId: intent.broadcastId,
         mode: LiveEnterMode.resume,
       ),
     );
-  });
+  }
 
   /// Ends or leaves the room the account is in.
   ///
@@ -341,6 +380,10 @@ final class ActiveBroadcastManager implements Disposable {
 
     _closingRoom = true;
     _cancelRoomWatch();
+
+    // The window goes before the room does: a PiP surface over a broadcast
+    // that is ending would be a status that is no longer true.
+    await _disarmPip();
 
     snapshot.value = LiveSnapshot.room(
       phase: .ending,
@@ -384,6 +427,7 @@ final class ActiveBroadcastManager implements Disposable {
 
     _closingRoom = true;
     _cancelRoomWatch();
+    await _disarmPip();
 
     final session = _session;
     _session = null;
@@ -412,6 +456,7 @@ final class ActiveBroadcastManager implements Disposable {
     final previous = _session;
     if (previous != null) {
       _session = null;
+      await _disarmPip();
       await previous.close(LiveCloseReason.replaced);
     }
 
@@ -434,6 +479,7 @@ final class ActiveBroadcastManager implements Disposable {
       // is watched before connecting, so no event of the join is missed.
       _session = session;
       _watchRoom(session);
+      _watchRole(session);
       await session.start();
 
       if (generation != _operationGeneration) {
@@ -478,8 +524,12 @@ final class ActiveBroadcastManager implements Disposable {
       // the next launch either: the broadcast ended while the app was away, or
       // this account is no longer part of it. Forgetting the record is what
       // stops every start from asking the same question again. A failure that
-      // could work later keeps its record, so the next launch tries again.
-      if (request.isRecovery && !failure.retryable) {
+      // could work later keeps its record, so the next launch tries again —
+      // and a rejected credential is one of those: it says the token was not
+      // usable at this moment, not that the room is gone.
+      if (request.isRecovery &&
+          !failure.retryable &&
+          !_isCredentialRefusal(error)) {
         await _quietly(
           _store.clear,
           'clearing a recovery record that cannot be used',
@@ -503,9 +553,32 @@ final class ActiveBroadcastManager implements Disposable {
     );
   }
 
+  /// Follows the cohost frames that change this session's publishing role.
+  ///
+  /// The session owns the token and capability; the manager owns the one
+  /// snapshot. This is how a promotion or demotion reaches the microphone and
+  /// end controls without a second role flag of its own.
+  void _watchRole(ActiveBroadcastSession session) {
+    unawaited(_roleSubscription?.cancel() ?? Future<void>.value());
+    _roleSubscription = session.roleChanges.listen((_) {
+      if (!identical(_session, session) || _closingRoom) return;
+      final phase = snapshot.value.phase;
+      if (phase != LivePhase.live && phase != LivePhase.reconnecting) return;
+
+      snapshot.value = LiveSnapshot.room(
+        phase: phase,
+        broadcast: session.broadcast,
+        accountId: _context.accountId,
+        canPublish: session.canPublish,
+      );
+    });
+  }
+
   void _cancelRoomWatch() {
     unawaited(_roomSubscription?.cancel() ?? Future<void>.value());
     _roomSubscription = null;
+    unawaited(_roleSubscription?.cancel() ?? Future<void>.value());
+    _roleSubscription = null;
     _outage?.cancel();
     _outage = null;
   }
@@ -595,6 +668,10 @@ final class ActiveBroadcastManager implements Disposable {
     _cancelRoomWatch();
     _session = null;
 
+    // The window closes with the room it was showing, on every ending — the
+    // host's own exit, an admin force, a quota end, or the socket saying so.
+    await _disarmPip();
+
     await session.close(LiveCloseReason.ended);
     _closingRoom = false;
 
@@ -670,7 +747,57 @@ final class ActiveBroadcastManager implements Disposable {
       accountId: _context.accountId,
       canPublish: session.canPublish,
     );
+
+    // Arming is what makes "leaving the app keeps the broadcast on screen"
+    // true. It is repeated on a reconnect (the process may have been frozen and
+    // the window lost) and ignored by an already-armed controller.
+    unawaited(_armPip(session));
   }
+
+  /// Prepares the floating window for a live room. Best effort.
+  Future<void> _armPip(ActiveBroadcastSession session) async {
+    final pip = _pip;
+    if (pip == null) return;
+
+    try {
+      await pip.arm(
+        broadcast: session.broadcast,
+        canPublish: session.canPublish,
+        microphoneEnabled: session.microphoneEnabled,
+        elapsed: session.timer.formattedTime,
+      );
+    } on Object catch (error, stackTrace) {
+      _logger.e(
+        'Could not arm the floating window',
+        tag: MenoLogTag.lifecycle.label,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  /// Closes the floating window, if this build has one. Best effort.
+  Future<void> _disarmPip() async {
+    try {
+      await _pip?.disarm();
+    } on Object catch (error, stackTrace) {
+      _logger.e(
+        'Could not disarm the floating window',
+        tag: MenoLogTag.lifecycle.label,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  /// Whether the failure is this launch's credential rather than the room.
+  ///
+  /// A 401 is what a recovery can present while the session is still being
+  /// renewed, so the record outlives it and the next launch asks again with a
+  /// working token. Everything else refused outright is about the broadcast or
+  /// this account's standing in it, and would be refused again.
+  bool _isCredentialRefusal(Object error) =>
+      error is MenoException && error.code == MenoErrorCode.unauthorized;
 
   /// A reason worth carrying, or null for the API's `none`.
   EndReason? _realReason(Broadcast summary) =>
@@ -724,6 +851,7 @@ final class ActiveBroadcastManager implements Disposable {
     await closeForAccountExit();
     await _endedSubscription?.cancel();
     _endedSubscription = null;
+    _pip?.dispose();
     join.dispose();
     leaveOrEnd.dispose();
     snapshot.dispose();

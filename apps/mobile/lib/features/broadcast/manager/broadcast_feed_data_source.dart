@@ -45,10 +45,20 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
     required this._http,
     required this._query,
     this.socket,
+    this.excludeScheduled = false,
     super.fetchMoreEnabled = true,
   }) {
     unawaited(_rebind());
   }
+
+  /// Whether rows waiting for a start time are left out of this list.
+  ///
+  /// The profile's "All broadcasts" sets this: a schedule is not a broadcast
+  /// that happened, it is one that has not, and it has a tab of its own. The
+  /// endpoint cannot say "not scheduled" — `status=inactive` carries drafts and
+  /// schedules alike — so the row is dropped here, where the section's meaning
+  /// already lives.
+  final bool excludeScheduled;
 
   final BroadcastHttpService _http;
 
@@ -132,8 +142,22 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
       return false;
     }
 
+    // An ended broadcast kept its start time, so having one is not enough to
+    // be scheduled: only a row that has not ended is waiting for its moment.
+    if (excludeScheduled &&
+        broadcast.startTime != null &&
+        !broadcast.state.hasEnded) {
+      return false;
+    }
+
     return switch (_query.type) {
       BroadcastsType.recentlyLive => broadcast.state.hasEnded,
+      // A scheduled row keeps its place until it ends, even once its start time
+      // has passed without the host going live: it is still the promise the
+      // host has to keep or cancel, so it must not fall out of the tab that
+      // exists to let them do either.
+      BroadcastsType.scheduled =>
+        broadcast.startTime != null && !broadcast.state.hasEnded,
       _ => true,
     };
   }
@@ -156,6 +180,9 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
     if (service != null) {
       _handles = [
         service.onHomeInvalidated.listen((_) => _refreshOnce()),
+        // Deletion is not section-specific: a soft-deleted broadcast is gone
+        // from every list, including one already on screen.
+        service.onBroadcastDeleted.listen(_onBroadcastDeleted),
         ..._handlesFor(service, _query.type),
       ];
     }
@@ -181,6 +208,7 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
     BroadcastsType.nowLive => [
       service.onNewBroadcast.listen(_onNewBroadcast),
       service.onEndedBroadcast.listen(_onEndedBroadcast),
+      service.onScheduledBroadcast.listen(_onScheduledBroadcast),
     ],
 
     BroadcastsType.recentlyLive => [
@@ -189,11 +217,22 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
       // title and no host (audit §3 M10). The ended broadcast reaches this list
       // by refetching, which is also where its real summary comes from.
       service.onEndedBroadcast.listen((_) => _refreshOnce()),
+      service.onScheduledBroadcast.listen(_onScheduledBroadcast),
+    ],
+
+    // A list of promises changes when one is made, rescheduled, cancelled or
+    // ended, and the last two are not rows it already holds. Refetching is what
+    // keeps it complete; the reminder frame still patches a card in place.
+    BroadcastsType.scheduled => [
+      service.onScheduledBroadcast.listen(_onScheduledBroadcast),
+      service.onBroadcastDeleted.listen((_) => _refreshOnce()),
+      service.onEndedBroadcast.listen((_) => _refreshOnce()),
     ],
 
     null => [
       service.onNewBroadcast.listen(_onNewBroadcast),
       service.onEndedBroadcast.listen(_onEndedBroadcast),
+      service.onScheduledBroadcast.listen(_onScheduledBroadcast),
     ],
   };
 
@@ -227,6 +266,43 @@ class BroadcastFeedDataSource extends PagedFeedDataSource<Broadcast> {
     if (!_matches(broadcast)) return;
 
     addItemAtStart(broadcast);
+  }
+
+  /// Replaces a scheduled broadcast's card with the frame's full answer.
+  ///
+  /// The reminder is sent when the start time arrives, not when the host has
+  /// gone live, so this must not insert the row into a live section. A feed
+  /// already holding the card gets the fresh start time and cover; one that
+  /// does not asks once for its first page, which is also how a newly scheduled
+  /// row reaches a creator's list.
+  void _onScheduledBroadcast(ScheduledBroadcastEvent event) {
+    final index = items.indexWhere(
+      (item) => itemsAreEqual(item, event.broadcast),
+    );
+    if (index == -1) {
+      _refreshOnce();
+      return;
+    }
+
+    // Remove and reinsert through the counted mutations: assigning in place
+    // leaves the count unchanged, so the list would never be told to repaint.
+    // Both calls happen before the next frame, so the card keeps its position.
+    final current = items[index];
+    removeObject(current);
+    items.insert(index, event.broadcast);
+    refreshItemCount();
+  }
+
+  /// Drops a broadcast the server soft-deleted.
+  ///
+  /// The frame carries only the id, and every list that already holds that
+  /// row must stop drawing it. A list that never held it has nothing to do,
+  /// so there is no refetch: deletion cannot add a row.
+  void _onBroadcastDeleted(BroadcastDeletedEvent event) {
+    final index = items.indexWhere((item) => item.id == event.broadcastId);
+    if (index == -1) return;
+
+    removeObject(items[index]);
   }
 
   void _onEndedBroadcast(EndedSignal ended) {

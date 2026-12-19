@@ -38,11 +38,13 @@
 //! [`auth::routes`] for the reasoning.
 
 mod auth;
+mod bible;
 mod broadcasts;
 mod chat;
 mod health;
 mod layers;
 mod metrics;
+mod moderation;
 mod notes;
 mod notifications;
 mod profile;
@@ -64,9 +66,11 @@ use crate::state::MenoState;
 // Every module's path list, so one test can assert the whole table. Re-exported rather
 // than re-declared: a list written twice is a list that will disagree with the router.
 pub use auth::{AUTH_PATHS, PROTECTED_PATHS};
+pub use bible::BIBLE_PATHS;
 pub use broadcasts::BROADCAST_PATHS;
 pub use chat::CHAT_PATHS;
 pub use health::HEALTH_PATHS;
+pub use moderation::MODERATION_PATHS;
 pub use notes::NOTES_PATHS;
 pub use notifications::NOTIFICATIONS_PATHS;
 pub use profile::PROFILE_PATHS;
@@ -91,8 +95,10 @@ pub fn build_routes(state: MenoState) -> Router {
     // Sharing one `Arc` keeps a single connection pool behind all of them.
     let redis = Arc::new(state.redis.clone());
     let idempotency_for_auth = Arc::clone(&redis);
+    let redis_for_bible = Arc::clone(&redis);
     let redis_for_broadcasts = Arc::clone(&redis);
     let redis_for_chat = Arc::clone(&redis);
+    let redis_for_moderation = Arc::clone(&redis);
     let redis_for_notes = Arc::clone(&redis);
     let redis_for_notifications = Arc::clone(&redis);
     let redis_for_profile = Arc::clone(&redis);
@@ -112,6 +118,10 @@ pub fn build_routes(state: MenoState) -> Router {
         // the auth middleware runs — and it completes *before* `on_upgrade`, so a
         // refused handshake is an HTTP status, not a socket that opens and closes.
         .route("/ws", get(ws::upgrade))
+        // The Bible catalogue: public, rate-limited, and merged at the root because its
+        // path is written `/bible/translations` in full inside its own table (the
+        // broadcast/notes pattern — `nest("/")` is refused by axum 0.8).
+        .merge(bible::routes(redis_for_bible).with_state(state.bible.clone()))
         // The auth handlers take [`AuthState`], not `MenoState`, so the sub-router is
         // built against its own state and then lifted to the application's with
         // `with_state`. That call is what `FromRef` is for: it projects the one field
@@ -178,6 +188,12 @@ pub fn build_routes(state: MenoState) -> Router {
             subscribers::routes(state.auth_guard.clone(), redis_for_subscribers)
                 .with_state(state.subscribers.clone()),
         )
+        // Moderation is merged for the same reason subscribers is: its paths are written
+        // `/moderation/...` in full inside its own table.
+        .merge(
+            moderation::routes(state.auth_guard.clone(), redis_for_moderation)
+                .with_state(state.moderation.clone()),
+        )
         .nest(
             "/settings",
             settings::routes(state.auth_guard.clone(), redis_for_settings)
@@ -211,9 +227,11 @@ mod tests {
     fn every_path() -> Vec<&'static str> {
         AUTH_PATHS
             .iter()
+            .chain(BIBLE_PATHS)
             .chain(BROADCAST_PATHS)
             .chain(CHAT_PATHS)
             .chain(HEALTH_PATHS)
+            .chain(MODERATION_PATHS)
             .chain(NOTES_PATHS)
             .chain(NOTIFICATIONS_PATHS)
             .chain(PROFILE_PATHS)
@@ -259,9 +277,10 @@ mod tests {
         // check by emptying its own list.
         assert_eq!(
             paths.len(),
-            50,
-            "fourteen auth endpoints, eleven broadcast ones, one chat, six notes/folders, \
-             five notifications, five subscribers, four profile, two settings and two probes"
+            59,
+            "fifteen auth endpoints, one bible catalogue, fourteen broadcast ones, one chat, \
+             four moderation, six notes/folders, five notifications, five subscribers, four \
+             profile, two settings and two probes"
         );
     }
 
@@ -275,9 +294,11 @@ mod tests {
         // one that carries the weight there.
         for (paths, prefix) in [
             (AUTH_PATHS, "/auth"),
+            (BIBLE_PATHS, "/"),
             (BROADCAST_PATHS, "/"),
             (CHAT_PATHS, "/"),
             (HEALTH_PATHS, "/health"),
+            (MODERATION_PATHS, "/"),
             (NOTES_PATHS, "/"),
             (NOTIFICATIONS_PATHS, "/"),
             (PROFILE_PATHS, "/users"),
@@ -321,7 +342,7 @@ mod tests {
                 "{path} is protected but not in the table"
             );
         }
-        assert_eq!(PROTECTED_PATHS.len(), 3);
+        assert_eq!(PROTECTED_PATHS.len(), 4);
         // `logout` presents its tokens in the body and must NOT be gated: signing out
         // requires no live credential to have been good a moment ago.
         assert!(

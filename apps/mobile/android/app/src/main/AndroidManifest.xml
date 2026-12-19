@@ -17,6 +17,12 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
     />
+    <!-- A listener's room is audio playback, not a recording: the same service
+         carries both types, and Android 14 requires a permission for each one
+         the service declares. -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+    />
 
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -44,10 +50,16 @@
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
     >
+        <!-- `supportsPictureInPicture` is what lets a live broadcast shrink into
+             the system's floating window. `configChanges` below already lists
+             screenSize, smallestScreenSize and screenLayout, so the activity is
+             not restarted when the window opens. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
@@ -75,7 +87,7 @@
             android:name="de.julianassmann.flutter_background.IsolateHolderService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="microphone|connectedDevice"
+            android:foregroundServiceType="microphone|connectedDevice|mediaPlayback"
         />
 
         <provider

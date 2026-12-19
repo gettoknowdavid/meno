@@ -11,6 +11,11 @@ import 'package:meno_ui/meno_ui.dart';
 /// from the open session, which exists exactly while there is a room. There is
 /// one implementation of this screen; the duplicate tab that resolved a timer
 /// nobody had registered is gone (audit L05).
+///
+/// The stage is also where reactions live: the strip under the controls sends
+/// them, and the overlay above paints what the room sends back. Neither is
+/// drawn when the session has no reaction manager, which is only ever a room
+/// that is closing.
 class LiveBroadcastPage extends WatchingStatefulWidget {
   const new({super.key});
 

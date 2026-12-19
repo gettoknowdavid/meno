@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_it/flutter_it.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:meno_mobile/_core/_core.dart';
@@ -61,6 +62,31 @@ void _registerCore(Config config, {HttpClient? httpClient}) {
   di.registerSingleton<Config>(config);
   di.registerSingleton<Clock>(const SystemClock());
   di.registerSingleton<MenoLogger>(MenoLoggerImpl(config.env));
+
+  // Telemetry is device-wide, not the account's: a crash before sign-in is
+  // just as real, and the service outlives every session. The sink is built
+  // once and shared, so an event and a crash from one session agree on their
+  // fields. Which sink ships is a deployment decision —
+  // `docs/crash-reporting-and-analytics.md`.
+  final telemetrySink = LogTelemetrySink(logger: di<MenoLogger>());
+  final crashReporting = CrashReportingService(
+    sink: telemetrySink,
+    context: TelemetryContext(
+      env: config.env.name,
+      platform: defaultTargetPlatform.name,
+      appVersion: 'unknown',
+      buildNumber: 'unknown',
+    ),
+    logger: di<MenoLogger>(),
+  );
+  di.registerSingleton<CrashReportingService>(crashReporting);
+  di.registerSingleton<AnalyticsService>(
+    AnalyticsService(
+      sink: telemetrySink,
+      reporting: crashReporting,
+      logger: di<MenoLogger>(),
+    ),
+  );
   di.registerSingleton<FlutterSecureStorage>(const FlutterSecureStorage());
   di.registerLazySingleton<SecureStorage>(
     () => SecureStorage(di<FlutterSecureStorage>()),
@@ -74,8 +100,15 @@ void _registerCore(Config config, {HttpClient? httpClient}) {
   // The bundled translations are device data, not an account's, so the seeder
   // belongs here rather than in the account scope.
   //
-  // Registered lazily and started explicitly from `bootstrap()`, not through
-  // `dependsOn: [Database]`. A dependency-based registration would need the
+  // `main()` starts the run — `startBibleSeeding()` right after `runApp` — so a
+  // cold start seeds whether or not anybody signs in, and the first frame is
+  // never behind a multi-second insert (`allReady()` does not wait for it).
+  // Everything that reads scripture awaits `ensureSeeded`, which hands back
+  // that same run instead of starting another, and a retry gets a fresh one
+  // through `di.reset()` + `configureDependencies`. The store's seed ledger
+  // means an interrupted run resumes on the next launch.
+  //
+  // No `dependsOn: [Database]`. A dependency-based registration needs the
   // store to be a *waitable* registration (`isAsync`, `signalsReady`, or a
   // pending result), and `test/_support/test_database.dart` deliberately
   // registers a synchronous in-memory store — so `dependsOn` makes
@@ -86,6 +119,17 @@ void _registerCore(Config config, {HttpClient? httpClient}) {
   di.registerLazySingleton<BibleLocalService>(
     () => BibleLocalService(di<Database>()),
   );
+  // The catalogue is public and the payloads are on the CDN, so neither needs
+  // a session — a device nobody is signed into can still add a translation.
+  di.registerLazySingleton<BibleCatalogueService>(
+    () => BibleCatalogueService(di<HttpClient>()),
+  );
+  di.registerLazySingleton<BibleDownloadService>(
+    () => BibleDownloadService(
+      http: di<HttpClient>(),
+      logger: di<MenoLogger>(),
+    ),
+  );
   di.registerLazySingleton<BibleManager>(
     () =>
         BibleManager(local: di<BibleLocalService>(), logger: di<MenoLogger>()),
@@ -94,12 +138,14 @@ void _registerCore(Config config, {HttpClient? httpClient}) {
     () => TranslationsManager(
       local: di<BibleLocalService>(),
       seed: di<BibleSeedService>(),
+      catalogue: di<BibleCatalogueService>(),
+      downloads: di<BibleDownloadService>(),
       logger: di<MenoLogger>(),
     ),
-    // The list is read as the manager is created, which can be before the
-    // launch-time seeding has finished. `initialize` waits for that same seed
-    // run and re-reads, so a translations sheet opened early fills in instead
-    // of showing an empty list until the app restarts.
+    // The list is read as the manager is created, which can be before the seed
+    // run has finished — creating the manager does not start it. `initialize`
+    // waits for that same run and re-reads, so a translations sheet opened
+    // early fills in instead of showing an empty list until the app restarts.
     onCreated: (manager) => manager.initialize.run(),
   );
   di.registerSingletonAsync<SharedPreferences>(SharedPreferences.getInstance);
@@ -109,6 +155,11 @@ void _registerCore(Config config, {HttpClient? httpClient}) {
   // through `allReady`. Awaiting the preferences here keeps a single chain.
   di.registerSingletonAsync<LocalStorage>(
     () async => LocalStorage(await di.getAsync<SharedPreferences>()),
+  );
+  // One device holds several accounts, so deleting one removes only the keys
+  // and rows that name it.
+  di.registerLazySingleton<AccountDataPurger>(
+    () => AccountDataPurger(di<LocalStorage>(), di<Database>()),
   );
   if (httpClient != null) {
     di.registerSingleton<HttpClient>(httpClient);
@@ -141,12 +192,29 @@ void _registerPlatformServices() {
     () => PermissionsService(di<LocalStorage>(), di<MenoLogger>()),
     dependsOn: [LocalStorage],
   );
-  di.registerLazySingleton<PushNotificationsService>(
-    () => PushNotificationsService(.instance, di<MenoLogger>()),
+
+  // The foreground service a live room runs behind. Device-wide rather than the
+  // account's: it wraps a platform capability, holds no identity, and its state
+  // is "a room is open" — which the account's own session is the one that
+  // knows.
+  di.registerLazySingleton<LiveBackgroundService>(
+    () => PlatformLiveBackgroundService(di<MenoLogger>()),
   );
-  di.registerLazySingleton<LocalNotificationsService>(
-    () => LocalNotificationsService(di<MenoLogger>()),
-  );
+
+  // TODO(firebase): restore once the project has a Firebase app to talk to.
+  //
+  // `FirebaseMessaging.instance` throws `[core/no-app] No Firebase App
+  // '[DEFAULT]' has been created` until `Firebase.initializeApp()` runs against
+  // a `google-services.json` / `firebase_options.dart`, and neither exists yet.
+  // Resolving either service is what reached Firebase, so both registrations
+  // are off until that initialisation is in place; the inbox itself is
+  // unaffected and `NotificationsManager` runs without push.
+  // di.registerLazySingleton<PushNotificationsService>(
+  //   () => PushNotificationsService(.instance, di<MenoLogger>()),
+  // );
+  // di.registerLazySingleton<LocalNotificationsService>(
+  //   () => LocalNotificationsService(di<MenoLogger>()),
+  // );
 }
 
 void _registerOnboarding() {
@@ -177,6 +245,7 @@ void _registerAuth() {
             credential,
             ticket: ticket,
           ),
+      clearLocalData: (accountId) => di<AccountDataPurger>().purge(accountId),
     ).init(),
   );
   di.registerLazySingleton<UserManager>(() => UserManager(di<AuthManager>()));

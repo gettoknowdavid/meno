@@ -24,11 +24,14 @@ use std::sync::Mutex;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{BroadcastFilter, BroadcastRepo, LiveBroadcast, ParticipantFilter};
+use super::{
+    BookmarkFilter, BookmarkedBroadcast, BroadcastFilter, BroadcastRepo, LiveBroadcast,
+    ParticipantFilter,
+};
 use crate::modules::broadcast::model::{
     Broadcast, BroadcastCohost, BroadcastParticipant, BroadcastPatch, BroadcastStatus,
     CohostInvitation, EndReason, InvitationStatus, JoinOutcome, JoinRequest, LeaveOutcome,
-    NewBroadcast, ParticipantRole, UserSummary, now,
+    NewBroadcast, ParticipantRole, PendingCohostInvitation, UserSummary, now,
 };
 use meno_core::Error as MenoError;
 
@@ -41,6 +44,17 @@ use meno_core::Error as MenoError;
 #[derive(Debug, Default)]
 pub struct InMemoryBroadcastRepo {
     state: Mutex<State>,
+}
+
+/// One saved bookmark, as the table holds it.
+#[derive(Debug, Clone, Copy)]
+struct Bookmark {
+    /// The account that saved it.
+    user_id: Uuid,
+    /// What was saved.
+    broadcast_id: Uuid,
+    /// When — the column this page is ordered by.
+    saved_at: OffsetDateTime,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +73,8 @@ struct State {
     invitations: Vec<CohostInvitation>,
     /// Broadcasts whose scheduled reminder has already gone out.
     scheduled_notified: Vec<Uuid>,
+    /// `broadcast_bookmarks`: one row per account and broadcast.
+    bookmarks: Vec<Bookmark>,
     clock: Option<OffsetDateTime>,
 }
 
@@ -372,6 +388,26 @@ impl BroadcastRepo for InMemoryBroadcastRepo {
             .collect())
     }
 
+    async fn find_open_scheduled_by_creator(
+        &self,
+        creator_id: Uuid,
+        exclude: Option<Uuid>,
+    ) -> Result<Option<Broadcast>, MenoError> {
+        // The same rule as the SQL: a resolved promise is one with an end time or a
+        // deletion. The start time is deliberately not compared to now.
+        Ok(self
+            .lock()
+            .broadcasts
+            .iter()
+            .filter(|b| b.creator_id == creator_id)
+            .filter(|b| b.status == BroadcastStatus::Inactive)
+            .filter(|b| b.end_time.is_none() && b.deleted_at.is_none())
+            .filter(|b| exclude != Some(b.id))
+            .filter(|b| b.start_time.is_some())
+            .min_by_key(|b| b.start_time)
+            .cloned())
+    }
+
     async fn set_abandoned_since(
         &self,
         id: Uuid,
@@ -442,6 +478,91 @@ impl BroadcastRepo for InMemoryBroadcastRepo {
         Ok(rows)
     }
 
+    async fn add_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        let mut state = self.lock();
+
+        // The adapter's foreign key refuses a row for a broadcast that is not
+        // there; the double says the same rather than inventing a bookmark for
+        // an id nothing can open.
+        if !state
+            .broadcasts
+            .iter()
+            .any(|b| b.id == broadcast_id && b.deleted_at.is_none())
+        {
+            return Err(crate::modules::broadcast::error::not_found());
+        }
+
+        if state
+            .bookmarks
+            .iter()
+            .any(|b| b.user_id == user_id && b.broadcast_id == broadcast_id)
+        {
+            return Ok(false);
+        }
+
+        let saved_at = Self::now(&state);
+        state.bookmarks.push(Bookmark {
+            user_id,
+            broadcast_id,
+            saved_at,
+        });
+        Ok(true)
+    }
+
+    async fn remove_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        let mut state = self.lock();
+        let before = state.bookmarks.len();
+        state
+            .bookmarks
+            .retain(|b| !(b.user_id == user_id && b.broadcast_id == broadcast_id));
+        Ok(state.bookmarks.len() != before)
+    }
+
+    async fn is_bookmarked(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        Ok(self
+            .lock()
+            .bookmarks
+            .iter()
+            .any(|b| b.user_id == user_id && b.broadcast_id == broadcast_id))
+    }
+
+    async fn list_bookmarks(
+        &self,
+        filter: BookmarkFilter,
+    ) -> Result<Vec<BookmarkedBroadcast>, MenoError> {
+        let state = self.lock();
+
+        let mut rows: Vec<BookmarkedBroadcast> = state
+            .bookmarks
+            .iter()
+            .filter(|bookmark| bookmark.user_id == filter.user_id)
+            .filter_map(|bookmark| {
+                state
+                    .broadcasts
+                    .iter()
+                    .find(|b| b.id == bookmark.broadcast_id && b.deleted_at.is_none())
+                    .map(|broadcast| BookmarkedBroadcast {
+                        broadcast: broadcast.clone(),
+                        saved_at: bookmark.saved_at,
+                    })
+            })
+            .collect();
+
+        // The keyset boundary, applied for real: a page that ignored it would
+        // return its first row forever and no assertion would notice.
+        if let Some((cursor_ts, cursor_id)) = filter.cursor {
+            rows.retain(|row| (row.saved_at, row.broadcast.id) < (cursor_ts, cursor_id));
+        }
+
+        rows.sort_by(|a, b| {
+            b.saved_at
+                .cmp(&a.saved_at)
+                .then(b.broadcast.id.cmp(&a.broadcast.id))
+        });
+        rows.truncate(filter.limit_plus_one.max(0) as usize);
+        Ok(rows)
+    }
+
     async fn live_participant_count(&self, broadcast_id: Uuid) -> Result<i64, MenoError> {
         Ok(self
             .lock()
@@ -449,6 +570,16 @@ impl BroadcastRepo for InMemoryBroadcastRepo {
             .iter()
             .filter(|p| p.broadcast_id == broadcast_id && p.is_present())
             .count() as i64)
+    }
+
+    async fn present_participant_ids(&self, broadcast_id: Uuid) -> Result<Vec<Uuid>, MenoError> {
+        Ok(self
+            .lock()
+            .participants
+            .iter()
+            .filter(|p| p.broadcast_id == broadcast_id && p.is_present())
+            .map(|p| p.participant_id)
+            .collect())
     }
 
     async fn join(&self, request: JoinRequest) -> Result<JoinOutcome, MenoError> {
@@ -674,6 +805,34 @@ impl BroadcastRepo for InMemoryBroadcastRepo {
             .iter()
             .find(|row| row.id == id)
             .cloned())
+    }
+
+    async fn list_pending_invitations(
+        &self,
+        invitee_id: Uuid,
+    ) -> Result<Vec<PendingCohostInvitation>, MenoError> {
+        let state = self.lock();
+        let mut pending: Vec<PendingCohostInvitation> = state
+            .invitations
+            .iter()
+            .filter(|row| row.invitee_id == invitee_id && row.status == InvitationStatus::Pending)
+            .filter_map(|row| {
+                let broadcast = state.broadcasts.iter().find(|b| {
+                    b.id == row.broadcast_id && b.deleted_at.is_none() && b.end_time.is_none()
+                })?;
+                let inviter = state.users.iter().find(|u| u.id == row.inviter_id)?;
+                Some(PendingCohostInvitation {
+                    id: row.id,
+                    broadcast_id: row.broadcast_id,
+                    status: row.status,
+                    created_at: row.created_at,
+                    broadcast_title: broadcast.title.clone(),
+                    inviter_name: inviter.full_name.clone(),
+                })
+            })
+            .collect();
+        pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(pending)
     }
 
     async fn respond_invitation(

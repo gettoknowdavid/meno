@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter_it/flutter_it.dart';
 import 'package:meno_mobile/_core/_core.dart' as core;
 import 'package:meno_mobile/_shared/services/database.dart';
 import 'package:meno_mobile/features/broadcast/model/_model.dart';
@@ -28,7 +31,7 @@ import 'package:meno_mobile/objectbox.g.dart';
 /// concurrent saves of the same draft cannot leave two rows (audit M06).
 /// Writes are desired-state setters (`setFavourite(…, isFavourite: false)`),
 /// never toggles, so replaying one cannot flip the value.
-final class BroadcastLocalService {
+final class BroadcastLocalService implements Disposable {
   /// Creates the store for one account.
   ///
   /// An invalid owner is refused here instead of being flattened into rows that
@@ -44,6 +47,15 @@ final class BroadcastLocalService {
   final core.Id _ownerId;
   final Database _database;
   final core.MenoLogger _logger;
+
+  final StreamController<void> _favouriteChanges =
+      StreamController<void>.broadcast();
+
+  /// Emits whenever a favourite row is written or removed.
+  ///
+  /// The favourites list is a copy of this box held in memory above here, so a
+  /// write has to say so: nothing else tells that copy the store changed.
+  Stream<void> get favouriteChanges => _favouriteChanges.stream;
 
   /// The owner every row of this service belongs to.
   core.Id get ownerId => _ownerId;
@@ -129,13 +141,8 @@ final class BroadcastLocalService {
     Broadcast broadcast, {
     required bool isFavourite,
   }) async {
-    final broadcastId = broadcast.id.getOrCrash;
-
     if (!isFavourite) {
-      final stored = _firstFavourite(broadcastId);
-      if (stored != null) {
-        await _database.favouriteBroadcastBox.removeAsync(stored.id);
-      }
+      await forgetFavourite(broadcast.id);
       return;
     }
 
@@ -149,6 +156,54 @@ final class BroadcastLocalService {
         savedAt: DateTime.now(),
       ).toRow,
     );
+    _favouriteChanges.add(null);
+  }
+
+  /// Forgets [broadcastId] when this account keeps it.
+  ///
+  /// Returns whether a row was removed. Unlike [setFavourite], this needs no
+  /// broadcast: a deletion frame carries only the id, and the stored row is
+  /// enough to find and remove.
+  Future<bool> forgetFavourite(core.Id broadcastId) async {
+    final stored = _firstFavourite(broadcastId.getOrCrash);
+    if (stored == null) return false;
+
+    _requireOwner(stored.ownerId);
+    await _database.favouriteBroadcastBox.removeAsync(stored.id);
+    _favouriteChanges.add(null);
+    return true;
+  }
+
+  /// Replaces this account's kept broadcasts with [favourites].
+  ///
+  /// A replacement rather than a merge because the API is the record: a
+  /// bookmark belongs to the account, not to this phone, so a row the server
+  /// no longer has is one this device should forget too. The caller passes the
+  /// page in the API's order, and `savedAt` is what the list is ordered by —
+  /// which is why the bookmarks page states it.
+  ///
+  /// Nothing is announced on `favouriteChanges`: this is a read of the server's
+  /// answer, and a change event here would ask the favourites manager to read
+  /// the same page again for every refresh (a loop, not a notification).
+  Future<List<FavouriteBroadcast>> replaceFavourites(
+    Iterable<FavouriteBroadcast> favourites,
+  ) async {
+    final box = _database.favouriteBroadcastBox;
+
+    final existing = box
+        .query(FavouriteBroadcastRow_.ownerId.equals(_ownerKey))
+        .build();
+    final stale = [for (final row in existing.find()) row.id];
+    existing.close();
+    if (stale.isNotEmpty) await box.removeManyAsync(stale);
+
+    final rows = [
+      for (final favourite in favourites)
+        favourite.copyWith(ownerId: _ownerId).toRow,
+    ];
+    if (rows.isNotEmpty) await box.putManyAsync(rows);
+
+    return this.favourites();
   }
 
   /// The account id as every row stores it.
@@ -239,8 +294,15 @@ final class BroadcastLocalService {
   }
 
   FavouriteBroadcastRow? _firstFavourite(String broadcastId) {
+    // The owner is part of the lookup, not checked afterwards: another
+    // account's row for the same broadcast must never be returned, and must
+    // never be the row a delete removes.
     final query = _database.favouriteBroadcastBox
-        .query(FavouriteBroadcastRow_.broadcastId.equals(broadcastId))
+        .query(
+          FavouriteBroadcastRow_.broadcastId
+              .equals(broadcastId)
+              .and(FavouriteBroadcastRow_.ownerId.equals(_ownerKey)),
+        )
         .build();
     try {
       return query.findFirst();
@@ -258,4 +320,7 @@ final class BroadcastLocalService {
     );
     throw const core.OwnerViolationException();
   }
+
+  @override
+  FutureOr<dynamic> onDispose() => _favouriteChanges.close();
 }

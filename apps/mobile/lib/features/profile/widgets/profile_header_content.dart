@@ -3,7 +3,6 @@ import 'package:meno_mobile/_core/_core.dart';
 import 'package:meno_mobile/features/profile/model/_model.dart';
 import 'package:meno_mobile/features/profile/widgets/profile_buttons.dart';
 import 'package:meno_ui/meno_ui.dart';
-import 'package:readmore/readmore.dart';
 import 'package:skeletonizer/skeletonizer.dart';
 
 /// The header of the signed-in account's own profile: avatar, counters, the
@@ -56,10 +55,11 @@ class MyProfileHeaderContent extends StatelessWidget {
                 child: Row(
                   children: [
                     Expanded(child: EditProfileButton(profile: profile)),
-                    Spaces.horizontalLarge,
-                    Expanded(
-                      child: ShareProfileButton(profile: profile.asProfile),
-                    ),
+                    // Sharing is commented out until a share link resolves.
+                    // Spaces.horizontalLarge,
+                    // Expanded(
+                    //   child: ShareProfileButton(profile: profile.asProfile),
+                    // ),
                   ],
                 ),
               ),
@@ -112,8 +112,11 @@ class UserProfileHeaderContent extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(child: SubscribeButton(profile: profile)),
-                  Spaces.horizontalLarge,
-                  Expanded(child: ShareProfileButton(profile: profile.target)),
+                  // Sharing is commented out until a share link resolves.
+                  // Spaces.horizontalLarge,
+                  // Expanded(
+                  //   child: ShareProfileButton(profile: profile.target),
+                  // ),
                 ],
               ),
             ),
@@ -137,15 +140,19 @@ class ProfileStatsRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox(
       height: 46,
+      // Each counter takes a third, so a long label shrinks with the column
+      // instead of pushing its neighbours off the card.
       child: Row(
         children: [
-          const SizedBox(width: 2),
-          _StatItem(title: 'Broadcasts', count: stats.broadcasts),
-          const Spacer(),
-          _StatItem(title: 'Subscribers', count: stats.followers),
-          const Spacer(),
-          _StatItem(title: 'Subscriptions', count: stats.following),
-          const SizedBox(width: 2),
+          Expanded(
+            child: _StatItem(title: 'Broadcasts', count: stats.broadcasts),
+          ),
+          Expanded(
+            child: _StatItem(title: 'Subscribers', count: stats.followers),
+          ),
+          Expanded(
+            child: _StatItem(title: 'Subscriptions', count: stats.following),
+          ),
         ],
       ),
     );
@@ -172,6 +179,9 @@ class _StatItem extends StatelessWidget {
           title,
           style: textTheme.microMedium,
           color: colors.onBackgroundVariant,
+          maxLines: 1,
+          overflow: .ellipsis,
+          textAlign: .center,
         ),
       ],
     );
@@ -188,20 +198,20 @@ class ProfileBio extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = MColorScheme.of(context);
     final textTheme = MTextTheme.of(context);
-    final style = textTheme.captionMedium.copyWith(
-      color: colors.onBackgroundVariant,
-    );
-    return ReadMoreText(
+    // final colors = MColorScheme.of(context);
+    // final style = textTheme.captionMedium.copyWith(
+    //   color: colors.onBackgroundVariant,
+    // );
+    return MText(
       bio.orEmpty,
       style: textTheme.captionRegular,
-      trimLines: 3,
-      trimMode: TrimMode.Line,
-      trimExpandedText: '\nless',
-      trimCollapsedText: '\nmore',
-      moreStyle: style,
-      lessStyle: style,
+      // trimLines: 3,
+      // trimMode: TrimMode.Line,
+      // trimExpandedText: '\nless',
+      // trimCollapsedText: '\nmore',
+      // moreStyle: style,
+      // lessStyle: style,
     );
   }
 }
@@ -224,13 +234,18 @@ class AccountUpgradeSection extends StatelessWidget {
         children: [
           const MTag(title: 'FREE ACCOUNT'),
           Spaces.horizontalLarge,
-          MTextButton(
-            label: 'Upgrade to Premium',
-            onPressed: () {},
-            style: TextButton.styleFrom(
-              padding: .zero,
-              textStyle: textTheme.captionMedium.copyWith(
-                decoration: .underline,
+          // The row is one line high: the action shrinks to whatever the tag
+          // leaves rather than overflowing the card.
+          Flexible(
+            child: MTextButton(
+              label: 'Upgrade to Premium',
+              onPressed: () {},
+              style: TextButton.styleFrom(
+                padding: const .symmetric(horizontal: 8),
+                shape: const RoundedRectangleBorder(borderRadius: Corners.sm),
+                textStyle: textTheme.captionMedium.copyWith(
+                  decoration: .underline,
+                ),
               ),
             ),
           ),

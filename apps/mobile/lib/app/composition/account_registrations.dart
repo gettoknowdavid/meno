@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_it/flutter_it.dart';
 import 'package:meno_mobile/_core/_core.dart';
+import 'package:meno_mobile/_routing/_routing.dart';
 import 'package:meno_mobile/_shared/_shared.dart';
 import 'package:meno_mobile/features/auth/auth.dart';
 import 'package:meno_mobile/features/broadcast/broadcast.dart';
@@ -11,6 +12,7 @@ import 'package:meno_mobile/features/notes/notes.dart';
 import 'package:meno_mobile/features/notification/notification.dart';
 import 'package:meno_mobile/features/profile/profile.dart';
 import 'package:meno_mobile/features/settings/settings.dart';
+import 'package:pip_kit/pip_kit.dart';
 
 /// Registers what belongs to one account, in that account's scope.
 ///
@@ -82,14 +84,17 @@ Future<void> registerAccountScope(
 
   // The invitee's half of the co-host handshake. It listens from the moment the
   // account is built rather than from a page: an invitation can arrive while
-  // the reader is anywhere, and the API never lists the ones it sent, so a
-  // frame this manager was not there to hear is an invitation lost.
+  // the reader is anywhere, and a frame this manager was not there to hear is
+  // only recovered by the API's pending list. Seeding that list here means an
+  // invitation sent while the app was closed is on screen before the inbox is
+  // opened.
   final invitations = CohostInvitationsManager(
     http: di<BroadcastHttpService>(),
     events: di<BroadcastSocketService>().onCohostEvent,
     logger: di<MenoLogger>(),
   )..init();
   scope.registerSingleton<CohostInvitationsManager>(invitations);
+  invitations.loadPending.run();
 
   scope.registerLazySingleton<CohostSearchManager>(
     () => CohostSearchManager(profiles: di<ProfileHttpService>()),
@@ -137,10 +142,16 @@ Future<void> registerAccountScope(
   // The account's own broadcasts. A draft carries the id that wrote it and a
   // favourite carries the id that kept it, so both go with the account; the
   // editor itself is created by its page, not here (Step 34).
-  scope.registerLazySingleton<FavouritesManager>(
-    () => FavouritesManager(
+  //
+  // Eager, unlike the screens that read it: it listens for deleted broadcasts
+  // from the moment the account exists, so a favourite is purged even if the
+  // favourites tab is never opened.
+  scope.registerSingleton<FavouritesManager>(
+    FavouritesManager(
       local: di<BroadcastLocalService>(),
+      http: di<BroadcastHttpService>(),
       logger: di<MenoLogger>(),
+      deletedBroadcasts: di<BroadcastSocketService>().onBroadcastDeleted,
     ),
   );
 
@@ -251,6 +262,7 @@ Future<void> registerAccountScope(
     context: context,
     http: di<ProfileHttpService>(),
     cache: di<ProfileCacheService>(),
+    profiles: di<UserProfileRepository>(),
     logger: di<MenoLogger>(),
   );
   await profile.init();
@@ -300,14 +312,17 @@ Future<void> registerAccountScope(
   );
 
   // Started as the account's first screen asks for the badge — Home — so an
-  // account that signs in gets its inbox, its device registration and its
-  // toasts without the notifications screen ever being opened.
+  // account that signs in gets its inbox and its toasts without the
+  // notifications screen ever being opened.
+  //
+  // TODO(firebase): pass `pushService: di<PushNotificationsService>()` and
+  // `localNotifications: di<LocalNotificationsService>()` once Firebase is
+  // initialised. Until then the manager is built without them and runs on the
+  // socket alone.
   scope.registerLazySingleton<NotificationsManager>(
     () => NotificationsManager(
       http: di<NotificationsHttpService>(),
       socket: di<NotificationsSocketService>(),
-      pushService: di<PushNotificationsService>(),
-      localNotifications: di<LocalNotificationsService>(),
       settings: di<SettingsHttpService>(),
       logger: di<MenoLogger>(),
     ),
@@ -346,57 +361,115 @@ Future<void> registerAccountScope(
     LiveSessionStore(di<LocalStorage>(), userId: credential.accountId),
   );
 
-  // The account's one live owner. Its session is built by the factory below —
-  // an ordinary object, created and closed by the manager — so nothing about a
-  // room is registered in the container.
-  scope.registerSingleton<ActiveBroadcastManager>(
-    ActiveBroadcastManager(
-      context: context,
-      gateway: BroadcastLiveGateway(di<BroadcastHttpService>()),
-      store: di<LiveSessionStore>(),
+  // The account's one open schedule, for the home banner. Lazily built, so a
+  // launch that opens on a screen without the banner does not ask about it.
+  scope.registerLazySingleton<ScheduledBroadcastManager>(
+    () => ScheduledBroadcastManager(
+      http: di<BroadcastHttpService>(),
+      socket: di<BroadcastSocketService>(),
+      accountId: credential.accountId,
       logger: di<MenoLogger>(),
-      endedBroadcasts: di<BroadcastSocketService>().onEndedBroadcast,
-      createSession: ({required session, required exitOnServer}) {
-        final participants = ParticipantsManager(
-          http: di<BroadcastHttpService>(),
-          socket: di<BroadcastSocketService>(),
-          broadcastId: session.broadcast.id,
-        );
-        // The room's chat, built with the session and closed with it. Both
-        // managers take the room's ids rather than the session, so neither can
-        // outlive the identity it writes into a frame.
-        final chat = ChatManager(
-          socket: di<ChatSocketService>(),
-          broadcastId: session.broadcast.id,
-          userId: session.userId,
-          logger: di<MenoLogger>(),
-        );
-        final chatList = ChatListManager(
-          http: di<ChatHttpService>(),
-          socket: di<ChatSocketService>(),
-          broadcastId: session.broadcast.id,
-          userId: session.userId,
-          logger: di<MenoLogger>(),
-        );
-
-        return ActiveBroadcastSession(
-          session: session,
-          room: _createRoomTransport(session.broadcast.id, session.userId),
-          roster: ParticipantsRoster(participants),
-          participants: participants,
-          chat: chat,
-          chatList: chatList,
-          clock: di<Clock>(),
-          logger: di<MenoLogger>(),
-          exitOnServer: exitOnServer,
-        );
-      },
     ),
   );
 
-  // A process that died inside a room comes back to it. Queued behind nothing
-  // else yet, and refused once an account exit has begun.
-  unawaited(di<ActiveBroadcastManager>().recover());
+  // The account's one live owner. Its session is built by the factory below —
+  // an ordinary object, created and closed by the manager — so nothing about a
+  // room is registered in the container.
+  final live = ActiveBroadcastManager(
+    context: context,
+    gateway: BroadcastLiveGateway(di<BroadcastHttpService>()),
+    store: di<LiveSessionStore>(),
+    logger: di<MenoLogger>(),
+    endedBroadcasts: di<BroadcastSocketService>().onEndedBroadcast,
+    createSession: ({required session, required exitOnServer}) {
+      final participants = ParticipantsManager(
+        http: di<BroadcastHttpService>(),
+        socket: di<BroadcastSocketService>(),
+        broadcastId: session.broadcast.id,
+      );
+
+      // The room's chat, built with the session and closed with it. Both
+      // managers take the room's ids rather than the session, so neither can
+      // outlive the identity it writes into a frame.
+      final chat = ChatManager(
+        socket: di<ChatSocketService>(),
+        broadcastId: session.broadcast.id,
+        userId: session.userId,
+        logger: di<MenoLogger>(),
+      );
+
+      final chatList = ChatListManager(
+        http: di<ChatHttpService>(),
+        socket: di<ChatSocketService>(),
+        broadcastId: session.broadcast.id,
+        userId: session.userId,
+        logger: di<MenoLogger>(),
+      );
+
+      // The room's reactions: the floating layer's source and the one place
+      // both strips send through. Built with the room for the same reason.
+      final reactions = ReactionsManager(
+        socket: di<ChatSocketService>(),
+        broadcastId: session.broadcast.id,
+        userId: session.userId,
+        logger: di<MenoLogger>(),
+      );
+
+      return ActiveBroadcastSession(
+        session: session,
+        room: _createRoomTransport(session.broadcast.id, session.userId),
+        roster: ParticipantsRoster(participants),
+        participants: participants,
+        chat: chat,
+        chatList: chatList,
+        reactions: reactions,
+        cohostEvents: di<BroadcastSocketService>().onCohostEvent,
+        background: di<LiveBackgroundService>(),
+        clock: di<Clock>(),
+        logger: di<MenoLogger>(),
+        exitOnServer: exitOnServer,
+      );
+    },
+  );
+
+  // The room's floating window. Attached after construction because it draws
+  // the manager's own snapshot, and handed the manager's own exit so the
+  // window's Leave/End is the same path as the room's. A desktop or iOS build
+  // never arms it (the controller asks the platform), and a test that attaches
+  // nothing gets a manager with no window at all.
+  live.attachPip(
+    LivePipController(
+      pip: PipController.instance,
+      logger: di<MenoLogger>(),
+      snapshot: live.snapshot,
+      accountId: context.accountId,
+      onExit: live.exitRoom,
+      onMicrophoneChanged: (enabled) async {
+        await live.session?.setMicrophoneEnabled(enabled);
+      },
+      // Expanding the window is the system bringing the app back. The room is
+      // normally still the screen underneath, but a reconnect or a dismissal
+      // can leave the app elsewhere, and the window promised the broadcast.
+      //
+      // The room is *pushed*, never `go`-ed to: the window is not a new root,
+      // it is a return. Replacing the stack with the room left it as the only
+      // route, so the next Back closed the activity instead of going Home.
+      onReturned: () {
+        if (!live.hasSession || !di.isRegistered<GoRouter>()) return;
+        final router = di<GoRouter>();
+        // Already in the room (or on its way in): the tab that was in front
+        // is the one to come back to, not a second copy of the room's first.
+        if (MRoutes.isInLiveSession(router.state.uri.path)) return;
+        unawaited(router.push<void>(MRoutes.liveBroadcast));
+      },
+    ),
+  );
+  scope.registerSingleton<ActiveBroadcastManager>(live);
+
+  // Recovery is *not* started here. This function runs before the account is
+  // published ready and before its credential is written back to the vault, so
+  // a request made from it can go out with the previous launch's token. The
+  // account subtree starts it once, on its first frame; see `AccountGate`.
 }
 
 /// The room transport one session opens.

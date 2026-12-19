@@ -12,10 +12,11 @@ import 'package:uuid/uuid.dart';
 
 /// The form that writes a broadcast, and the draft behind it.
 ///
-/// Creating a broadcast is four steps the API has no single call for — create
-/// the row, store its cover, go live for a token, hand the session to the live
-/// owner — and the draft records how far it got, so a creation interrupted
-/// between two of them is resumed rather than started again. A draft is written
+/// Creating a broadcast is several steps the API has no single call for —
+/// create the row, store its cover, invite the co-hosts picked here, then go
+/// live for a token and hand the session to the live owner — and the draft
+/// records how far it got, so a creation interrupted between two of them is
+/// resumed rather than started again. A draft is written
 /// on every edit for the
 /// same reason: the form is the only place the user's work lives until the API
 /// has it.
@@ -39,10 +40,12 @@ final class BroadcastEditorManager implements Disposable {
         try {
           if (_createdBroadcastId != null &&
               step.value.index >= BroadcastCreationStep.created.index) {
-            // The row exists but its cover may not: an earlier press can have
-            // stopped between the two, and going live now would leave the
-            // picture the user picked on this device alone.
+            // The row exists but its cover or invitations may not: an earlier
+            // press can have stopped between them, and going live now would
+            // leave the picture the user picked on this device alone or the
+            // picked accounts never invited.
             await _uploadArtwork();
+            await _inviteCohosts(draft);
             return;
           }
 
@@ -58,8 +61,13 @@ final class BroadcastEditorManager implements Disposable {
                 ? null
                 : draft.description,
             imageId: draft.imageId,
-            cohosts: [for (final id in draft.cohosts) id.getOrCrash],
-            recordingEnabled: draft.record,
+            timeZone: draft.timeZone,
+            startTime: draft.startTime,
+            // A build without the record switch must not create a
+            // recording-enabled broadcast: a draft saved by an older build can
+            // still carry `record: true`, and the form no longer offers a way
+            // to turn it off.
+            recordingEnabled: FeatureFlags.recording && draft.record,
           );
           _createdBroadcastId = created.id;
           step.value = .created;
@@ -69,6 +77,12 @@ final class BroadcastEditorManager implements Disposable {
           // under the broadcast's id, and the API refuses to change the cover
           // of a row that is already on air.
           await _uploadArtwork();
+
+          // The row exists, so the co-hosts picked in the editor can be invited
+          // through the same handshake every other invite uses. A failure here
+          // keeps the draft at `.created`, so the next press resumes with the
+          // invitations rather than creating a second broadcast.
+          await _inviteCohosts(draft);
         } on Object {
           // A creation that did not finish is the one time a draft is kept
           // without being asked for.
@@ -123,7 +137,7 @@ final class BroadcastEditorManager implements Disposable {
           }
 
           session.value = committed ?? _active.session?.details;
-          await _forgetStartedDraft();
+          await _forgetConsumedDraft();
         } on Object {
           await _keepFailedStart();
           rethrow;
@@ -139,6 +153,8 @@ final class BroadcastEditorManager implements Disposable {
       hasUnsavedChanges.value = false;
       title.value = '';
       description.value = '';
+      startTime.value = null;
+      timeZone.value = null;
       imagePath.value = null;
       cohosts.startTransAction();
       cohosts.clear();
@@ -158,6 +174,8 @@ final class BroadcastEditorManager implements Disposable {
       _draftId = draft.id;
       title.value = draft.title;
       description.value = draft.description;
+      startTime.value = draft.startTime;
+      timeZone.value = draft.timeZone;
       imagePath.value = draft.imagePath;
       record.value = draft.record;
       cohosts.startTransAction();
@@ -167,6 +185,10 @@ final class BroadcastEditorManager implements Disposable {
       // The stored draft kept the ids and nothing else, so a reopened form
       // shows its chips without names.
       pickedCohosts.value = [];
+      // A reopened draft may already have invited them on the press that
+      // stopped. The API upserts an outstanding invitation anyway, so the
+      // worst case after a restart is one repeated frame, never a lost invite.
+      _invitedCohosts.clear();
 
       _createdBroadcastId = draft.createdBroadcastId;
       step.value = draft.creationStep;
@@ -229,6 +251,15 @@ final class BroadcastEditorManager implements Disposable {
   /// The key the API stored the chosen cover under, as the draft last knew it.
   String? _uploadedImageId;
 
+  /// The co-hosts already invited for the row this draft created.
+  ///
+  /// A creation that stopped after some invitations must not re-send them on
+  /// the retry: the invitee would get one frame per press for the same
+  /// invitation. The ids are in memory only; a draft reopened after a restart
+  /// starts empty, which is safe because the API upserts an outstanding
+  /// invitation instead of refusing the repeat.
+  final Set<String> _invitedCohosts = {};
+
   /// The local path whose bytes that key holds.
   ///
   /// Kept beside [imagePath] so a second press of Start does not send the same
@@ -246,6 +277,12 @@ final class BroadcastEditorManager implements Disposable {
 
   /// The description as typed, for the same reason.
   final ValueNotifier<String?> description = ValueNotifier('');
+
+  /// When this broadcast should start, in UTC. Null means go live now.
+  final ValueNotifier<DateTime?> startTime = ValueNotifier(null);
+
+  /// The IANA zone the start time was chosen in, when the device named one.
+  final ValueNotifier<String?> timeZone = ValueNotifier(null);
 
   /// The locally picked image, until the API has one.
   final imagePath = ValueNotifier<ImageInput?>(null);
@@ -265,10 +302,42 @@ final class BroadcastEditorManager implements Disposable {
   /// Whether the form can be submitted.
   ///
   /// A title and a description are what the API requires; the cohost limit is
-  /// the editor's own rule and is enforced by [toggleCohost].
-  late final ValueListenable<bool> canSubmit = title.map(
-    (value) => SingleLineString(value).isValid,
+  /// the editor's own rule and is enforced by [toggleCohost]. A chosen start
+  /// must still be in the future when the form is read.
+  late final ValueListenable<bool> canSubmit = title.combineLatest(
+    startTime,
+    (value, start) =>
+        SingleLineString(value).isValid &&
+        (start == null || start.isAfter(DateTime.now().toUtc())),
   );
+
+  /// Whether this form creates a scheduled broadcast rather than going live.
+  bool get isScheduled => startTime.value != null;
+
+  /// Whether the chosen start, if any, has not passed.
+  bool get hasFutureStart {
+    final start = startTime.value;
+    return start == null || start.isAfter(DateTime.now().toUtc());
+  }
+
+  /// The broadcast this form created, once a creation succeeded.
+  ///
+  /// Used by the page to open a scheduled broadcast's lobby after creation.
+  Id? get createdBroadcastId => _createdBroadcastId;
+
+  /// Chooses [start] (converted to UTC) and the zone it was chosen in.
+  void scheduleAt(DateTime start, {String? zone}) {
+    hasUnsavedChanges.value = true;
+    startTime.value = start.toUtc();
+    timeZone.value = (zone?.trim().isEmpty ?? true) ? null : zone!.trim();
+  }
+
+  /// Turns the form back into an immediate broadcast.
+  void clearSchedule() {
+    hasUnsavedChanges.value = true;
+    startTime.value = null;
+    timeZone.value = null;
+  }
 
   void onTitleChanged(String input) {
     hasUnsavedChanges.value = true;
@@ -288,7 +357,8 @@ final class BroadcastEditorManager implements Disposable {
   /// Adds [cohostId] to the form, or removes it.
   ///
   /// Capped at [maxCohosts], which is the API's own limit: an invitation past
-  /// it would be refused at creation, so the form stops where the API does.
+  /// it would be refused once the broadcast exists, so the form stops where the
+  /// API does.
   void toggleCohost(Id cohostId, {Profile? profile}) {
     hasUnsavedChanges.value = true;
     if (cohosts.contains(cohostId)) {
@@ -322,7 +392,8 @@ final class BroadcastEditorManager implements Disposable {
   /// Loads the account's drafts.
   late final Command<void, void> loadDrafts;
 
-  /// `POST /broadcasts`, resuming a half-made one when there is one.
+  /// `POST /broadcasts`, then its cover and co-host invitations, resuming a
+  /// half-made one when there is one.
   late final Command<BroadcastDraft, void> createBroadcast;
 
   /// `POST /broadcasts/{id}/live`, then the entry that opens the room.
@@ -354,7 +425,9 @@ final class BroadcastEditorManager implements Disposable {
     ownerId: _userId,
     title: title.value,
     description: description.value,
-    record: record.value,
+    startTime: startTime.value,
+    timeZone: timeZone.value,
+    record: FeatureFlags.recording && record.value,
     cohosts: cohosts.toList(),
     imagePath: imagePath.value,
     imageId: _uploadedImageId,
@@ -432,6 +505,8 @@ final class BroadcastEditorManager implements Disposable {
     drafts.dispose();
     title.dispose();
     description.dispose();
+    startTime.dispose();
+    timeZone.dispose();
     imagePath.dispose();
     cohosts.dispose();
     pickedCohosts.dispose();
@@ -459,6 +534,7 @@ final class BroadcastEditorManager implements Disposable {
   void _resetCreationState() {
     _uploadedImageId = null;
     _uploadedImagePath = null;
+    _invitedCohosts.clear();
     // The next creation is a different broadcast, so it must not be able to
     // replay this one's stored outcome.
     _liveKey = null;
@@ -493,14 +569,20 @@ final class BroadcastEditorManager implements Disposable {
     }
   }
 
-  /// Forgets the draft a started broadcast came from.
+  /// Forgets the draft a scheduled creation consumed.
+  ///
+  /// The page calls this only after `createBroadcast` succeeded, so a creation
+  /// interrupted before the API answered still keeps its draft and can resume.
+  Future<void> finishScheduledCreation() => _forgetConsumedDraft();
+
+  /// Forgets the draft a finished creation came from.
   ///
   /// A draft that outlives its broadcast is a button that restarts an ended
   /// one: its `createdBroadcastId` names a terminal row, so every later press
   /// is refused and the user is held on a form they already finished. The
   /// broadcast itself lives on in the catalogue and the ended page; the
   /// draft's job is done.
-  Future<void> _forgetStartedDraft() async {
+  Future<void> _forgetConsumedDraft() async {
     final draftId = _draftId;
     // Cleared first, so nothing written after this point re-creates the row.
     _draftId = null;
@@ -508,6 +590,37 @@ final class BroadcastEditorManager implements Disposable {
 
     await _local.deleteDraft(draftId);
     _loadDrafts();
+  }
+
+  /// Invites the accounts picked in the editor, now that the row exists.
+  ///
+  /// A pick in the editor is not a co-host: it is somebody this host wants to
+  /// ask. Sending the ids on creation used to insert them as co-hosts without
+  /// their answer (backend gap 22); this is the same handshake the room's
+  /// invite sheet uses, so the invitee gets the notification and the
+  /// invitation card, and joins only by accepting.
+  ///
+  /// Each successful id is remembered, so a retry after a later invitation
+  /// failed asks only the rest. Nothing is cleared here: the draft is forgotten
+  /// by the page once the creation — and for an immediate broadcast the room —
+  /// has succeeded.
+  Future<void> _inviteCohosts(BroadcastDraft draft) async {
+    final broadcastId = _createdBroadcastId;
+    if (broadcastId == null) return;
+
+    for (final cohostId in draft.cohosts) {
+      final key = cohostId.getOrCrash;
+      if (!_invitedCohosts.add(key)) continue;
+
+      try {
+        await _http.inviteCohost(broadcastId, cohostId);
+      } on Object {
+        // Not invited, so the retry must ask again. Earlier ids stay marked:
+        // they already have their invitation.
+        _invitedCohosts.remove(key);
+        rethrow;
+      }
+    }
   }
 
   /// Sends the picked picture to the API, once.

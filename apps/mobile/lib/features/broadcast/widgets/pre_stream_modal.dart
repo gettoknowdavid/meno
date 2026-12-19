@@ -28,8 +28,15 @@ class PreStreamModal extends WatchingWidget {
         return;
       }
 
-      final leave = await PreStreamLeaveDialog.show(ctx);
-      if (!(leave ?? false)) return;
+      final leave = await MConfirmationDialog.show(
+        ctx,
+        title: 'You are already in a broadcast',
+        description:
+            'Leave the current broadcast before joining another one?',
+        confirmLabel: 'Leave and join',
+        variant: MConfirmationDialogVariant.danger,
+      );
+      if (!leave) return;
       if (!di.isRegistered<ActiveBroadcastManager>()) return;
       await di<ActiveBroadcastManager>().exitRoom();
       if (!ctx.mounted) return;
@@ -168,7 +175,7 @@ class _TopSection extends StatelessWidget {
                     broadcast.title.orEmpty,
                     style: textTheme.subheadingMedium,
                     maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: .ellipsis,
                   ),
                   const SizedBox(height: 6),
                   const MBadge.live(),
@@ -177,7 +184,7 @@ class _TopSection extends StatelessWidget {
                     broadcast.hostName.orEmpty,
                     style: textTheme.captionRegular,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: .ellipsis,
                   ),
                   Spaces.verticalMedium,
                   PreStreamActionButtons(broadcast: broadcast),
@@ -250,26 +257,42 @@ class PreStreamActionButtons extends WatchingWidget {
     // can only fail is not an action.
     final isHost = broadcast.isHostedBy(di<ActiveBroadcastManager>().accountId);
 
+    // A schedule is a promise the host still has to keep: the API writes the
+    // start time but deliberately does not open the room. This is the one
+    // place a host reaches their own inactive broadcast, so it is where the
+    // manual go-live belongs.
+    final startsHere = isHost && broadcast.isScheduled;
+
     return SizedBox(
       height: 32,
       child: Row(
         children: [
           Expanded(
             child: MPrimaryButton(
-              label: 'Join',
+              label: startsHere ? 'Go Live' : 'Join',
               loading: isJoining,
-              onPressed: () => live.join.run(
-                LiveEnterRequest(
-                  broadcastId: broadcast.id,
-                  mode: LiveEnterMode.listen,
-                ),
-              ),
+              onPressed: () async {
+                // Opening the room is the host speaking, so the microphone is
+                // asked for here just as it is in the immediate-start editor.
+                if (startsHere && !await PermissionPrompts.broadcast(context)) {
+                  return;
+                }
+                live.join.run(
+                  LiveEnterRequest(
+                    broadcastId: broadcast.id,
+                    mode: startsHere
+                        ? LiveEnterMode.host
+                        : LiveEnterMode.listen,
+                  ),
+                );
+              },
             ),
           ),
-          Spaces.horizontalSmall,
-          Expanded(
-            child: MSecondaryButton(label: 'Share', onPressed: () {}),
-          ),
+          // Sharing is commented out until a share link resolves.
+          // Spaces.horizontalSmall,
+          // Expanded(
+          //   child: MSecondaryButton(label: 'Share', onPressed: () {}),
+          // ),
           if (isHost) ...[
             Spaces.horizontalSmall,
             Expanded(
@@ -295,8 +318,8 @@ class PreStreamDescriptionSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = MTextTheme.of(context);
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: .start,
+      mainAxisSize: .min,
       children: [
         Row(
           children: [

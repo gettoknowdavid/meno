@@ -47,7 +47,7 @@ use uuid::Uuid;
 use super::model::{
     Broadcast, BroadcastCohost, BroadcastParticipant, BroadcastPatch, BroadcastStatus,
     CohostInvitation, EndReason, InvitationStatus, JoinOutcome, JoinRequest, LeaveOutcome,
-    NewBroadcast, ParticipantRole, UserSummary,
+    NewBroadcast, ParticipantRole, PendingCohostInvitation, UserSummary,
 };
 
 /// Postgres-backed storage for the broadcast module.
@@ -107,6 +107,23 @@ pub trait BroadcastRepo: Send + Sync + std::fmt::Debug {
     /// second attempt into a refusal before any media or row change happens.
     async fn find_live_by_creator(&self, creator_id: Uuid) -> Result<Option<Broadcast>, MenoError>;
 
+    /// The broadcast `creator_id` has scheduled and not yet resolved, or `None`.
+    ///
+    /// One account may have one scheduled broadcast at a time: a schedule is a promise
+    /// the host still has to keep, and two open promises make "which one is starting?"
+    /// a question the client cannot answer. The slot is held until the promise is
+    /// resolved — cancelled (a soft delete) or ended after going live — not merely until
+    /// its start time passes: a broadcast that is 10 AM tomorrow is still the next one
+    /// at 10:01 tomorrow if nobody has gone live or cancelled it.
+    ///
+    /// `exclude` lets an edit re-state the time it already has without colliding with
+    /// itself.
+    async fn find_open_scheduled_by_creator(
+        &self,
+        creator_id: Uuid,
+        exclude: Option<Uuid>,
+    ) -> Result<Option<Broadcast>, MenoError>;
+
     /// Every broadcast currently on air, reduced to what abandonment is decided from.
     ///
     /// The reaper asks this every tick. Deliberately not a page: a room left behind is
@@ -126,6 +143,16 @@ pub trait BroadcastRepo: Send + Sync + std::fmt::Debug {
 
     /// How many people are in the room right now.
     async fn live_participant_count(&self, broadcast_id: Uuid) -> Result<i64, MenoError>;
+
+    /// Every account whose participant row on `broadcast_id` is still open.
+    ///
+    /// The room's audience as *this application* recorded it, which is not the same
+    /// set the media server reports: a listener who joined over HTTP has a row whether
+    /// or not their media client ever connected, and a fan-out that only asked LiveKit
+    /// therefore missed exactly the people it exists for.
+    ///
+    /// Unpaginated on purpose — this feeds a notification recipient list, not a screen.
+    async fn present_participant_ids(&self, broadcast_id: Uuid) -> Result<Vec<Uuid>, MenoError>;
 
     // ── participants (§7.6) ───────────────────────────────────────────────
 
@@ -202,6 +229,16 @@ pub trait BroadcastRepo: Send + Sync + std::fmt::Debug {
     /// An invitation by id, whatever its status.
     async fn find_invitation(&self, id: Uuid) -> Result<Option<CohostInvitation>, MenoError>;
 
+    /// The pending invitations `invitee_id` can still answer, newest first.
+    ///
+    /// Joined to the broadcast and the inviter because the card is shown from this read
+    /// alone; an invitation whose broadcast has ended or been deleted is omitted, since
+    /// there is nothing left to co-host.
+    async fn list_pending_invitations(
+        &self,
+        invitee_id: Uuid,
+    ) -> Result<Vec<PendingCohostInvitation>, MenoError>;
+
     /// Record the invitee's answer; `None` when the row does not exist.
     async fn respond_invitation(
         &self,
@@ -209,6 +246,37 @@ pub trait BroadcastRepo: Send + Sync + std::fmt::Debug {
         status: InvitationStatus,
         at: OffsetDateTime,
     ) -> Result<Option<CohostInvitation>, MenoError>;
+
+    // ── bookmarks (migration 0007) ────────────────────────────────────────
+
+    /// Save `broadcast_id` for `user_id`.
+    ///
+    /// Idempotent: an upsert on `(user_id, broadcast_id)`, so keeping the same
+    /// broadcast twice leaves one row and answers `false` the second time. A
+    /// repeated tap is a normal thing for a star to do, not an error.
+    async fn add_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError>;
+
+    /// Forget `broadcast_id` for `user_id`; `true` when a row was removed.
+    ///
+    /// The service treats "was not kept" as success: the caller asked for it to
+    /// be gone, and it is.
+    async fn remove_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError>;
+
+    /// Whether `user_id` has kept `broadcast_id`.
+    ///
+    /// The read behind `isBookmarked` on a broadcast response, so a detail and a
+    /// list cannot disagree about the same account's standing.
+    async fn is_bookmarked(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError>;
+
+    /// One page of `user_id`'s bookmarks, newest save first.
+    ///
+    /// Joined to `broadcasts`, so a deleted broadcast is not in the answer — the
+    /// row outlives the soft delete, and a card for something that no longer
+    /// exists is worse than a shorter page.
+    async fn list_bookmarks(
+        &self,
+        filter: BookmarkFilter,
+    ) -> Result<Vec<BookmarkedBroadcast>, MenoError>;
 
     // ── scheduled reminders (§8.2's start job) ────────────────────────────
 
@@ -279,6 +347,34 @@ pub struct BroadcastFilter {
     pub cursor: Option<(OffsetDateTime, Uuid)>,
     /// Sort direction.
     pub order: meno_core::Order,
+}
+
+/// The filter a bookmark page is read with.
+///
+/// The cursor is `(saved_at, broadcast_id)` rather than `(created_at, id)`,
+/// because this page is ordered by when the account saved the broadcast — the
+/// index migration 0007 created. Decoded at the edge like every other cursor, so
+/// no `WHERE` clause is ever built from a string.
+#[derive(Debug, Clone, Copy)]
+pub struct BookmarkFilter {
+    /// Whose bookmarks.
+    pub user_id: Uuid,
+    /// The page size, plus the one probe row.
+    pub limit_plus_one: i64,
+    /// The exclusive keyset boundary from the previous page.
+    pub cursor: Option<(OffsetDateTime, Uuid)>,
+}
+
+/// A bookmarked broadcast with the moment it was saved.
+///
+/// The pair, not a bare [`Broadcast`]: the page is ordered by `saved_at`, and a
+/// projection that dropped it could not build the next page's cursor.
+#[derive(Debug, Clone)]
+pub struct BookmarkedBroadcast {
+    /// The broadcast itself.
+    pub broadcast: Broadcast,
+    /// When the account saved it.
+    pub saved_at: OffsetDateTime,
 }
 
 /// The filter a participant roster is read with.

@@ -263,6 +263,16 @@ abstract class BroadcastDraft with _$BroadcastDraft {
     @Default(Id.empty) Id ownerId,
     @Default('') String title,
     String? description,
+
+    /// When a scheduled broadcast should start, in UTC.
+    ///
+    /// Null means "go live now". A value makes this a scheduled creation: the
+    /// row is written with the time but the room is not entered until the host
+    /// presses go live.
+    DateTime? startTime,
+
+    /// The IANA zone the start time was chosen in, when the device named one.
+    String? timeZone,
     @Default(false) bool record,
     @Default(<Id>[]) List<Id> cohosts,
     ImageInput? imagePath,
@@ -708,4 +718,20 @@ final class CohostSession {
   /// A draft's invitation is accepted without one: the token is minted at
   /// go-live, for the room that does not exist yet.
   final String? livekitToken;
+}
+
+/// The room session an accepted invitation enters with.
+extension CohostSessionEntry on CohostSession {
+  /// Builds the entry credential the accept endpoint already produced.
+  ///
+  /// The endpoint has added the account to the room and joined its socket, so
+  /// asking `/join` again would answer `ALREADY_JOINED`. This keeps that
+  /// token, and marks the broadcast with the role the acceptance granted.
+  BroadcastSession toBroadcastSession(Broadcast broadcast) => BroadcastSession(
+    userId: user.id,
+    broadcast: broadcast.copyWith(participantRole: .cohost),
+    token: livekitToken ?? '',
+    canPublish: true,
+    timestamp: DateTime.now(),
+  );
 }

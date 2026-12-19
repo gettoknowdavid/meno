@@ -55,12 +55,15 @@ use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{BroadcastFilter, BroadcastRepo, LiveBroadcast, ParticipantFilter, RepoDeps};
+use super::{
+    BookmarkFilter, BookmarkedBroadcast, BroadcastFilter, BroadcastRepo, LiveBroadcast,
+    ParticipantFilter, RepoDeps,
+};
 use crate::infrastructure::query::{ColumnName, push_cursor_condition, push_order_and_limit};
 use crate::modules::broadcast::error;
 use crate::modules::broadcast::model::{
     Broadcast, BroadcastCohost, BroadcastParticipant, BroadcastPatch, EndReason, JoinOutcome,
-    JoinRequest, LeaveOutcome, NewBroadcast, ParticipantRole, UserSummary,
+    JoinRequest, LeaveOutcome, NewBroadcast, ParticipantRole, PendingCohostInvitation, UserSummary,
 };
 use crate::modules::broadcast::model::{CohostInvitation, InvitationStatus};
 use meno_core::Error as MenoError;
@@ -95,6 +98,20 @@ fn statement(template: &str) -> AssertSqlSafe<String> {
             .replace("{COHOST_COLUMNS}", COHOST_COLUMNS)
             .replace("{USER_COLUMNS}", USER_COLUMNS),
     )
+}
+
+/// [`BROADCAST_COLUMNS`] with `alias.` in front of every name, for a statement
+/// that joins another table.
+///
+/// Derived from the same `const`, so a column added to the projection cannot be
+/// missing from the joined read — the failure mode a second hand-written list
+/// would eventually produce.
+fn qualified_columns(alias: &str) -> String {
+    BROADCAST_COLUMNS
+        .split(',')
+        .map(|column| format!("{alias}.{}", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The head of a statement a [`QueryBuilder`] then appends to.
@@ -336,6 +353,51 @@ impl BroadcastRepo for PgBroadcastRepo {
         .map_err(|e| database("list_live", e))
     }
 
+    async fn find_open_scheduled_by_creator(
+        &self,
+        creator_id: Uuid,
+        exclude: Option<Uuid>,
+    ) -> Result<Option<Broadcast>, MenoError> {
+        // No clock in this filter, deliberately: the slot is held until the promise is
+        // resolved. Dropping the row once its start time passed would let a host
+        // schedule a second broadcast for 10:05 while the 10:00 one was still waiting
+        // for them to go live or cancel it. `end_time IS NULL` is what "resolved" means
+        // for the go-live path; `deleted_at IS NULL` is the cancel path.
+        //
+        // `id IS DISTINCT FROM $2` is true for every row when the exclusion is null, so
+        // a create and an edit share one statement.
+        sqlx::query_as::<_, Broadcast>(statement(
+            "SELECT {BROADCAST_COLUMNS} FROM broadcasts \
+             WHERE creator_id = $1 AND status = 'inactive' AND end_time IS NULL \
+               AND start_time IS NOT NULL AND deleted_at IS NULL \
+               AND id IS DISTINCT FROM $2 \
+             ORDER BY start_time ASC \
+             LIMIT 1",
+        ))
+        .bind(creator_id)
+        .bind(exclude)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| database("find_open_scheduled_by_creator", e))
+    }
+
+    async fn set_abandoned_since(
+        &self,
+        id: Uuid,
+        since: Option<OffsetDateTime>,
+    ) -> Result<(), MenoError> {
+        sqlx::query(
+            "UPDATE broadcasts SET abandoned_since = $2 \
+             WHERE id = $1 AND status = 'active' AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(since)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| database("set_abandoned_since", e))
+    }
+
     async fn create_invitation(
         &self,
         broadcast_id: Uuid,
@@ -367,6 +429,26 @@ impl BroadcastRepo for PgBroadcastRepo {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| database("find_invitation", e))
+    }
+
+    async fn list_pending_invitations(
+        &self,
+        invitee_id: Uuid,
+    ) -> Result<Vec<PendingCohostInvitation>, MenoError> {
+        sqlx::query_as::<_, PendingCohostInvitation>(
+            "SELECT i.id, i.broadcast_id, i.status, i.created_at, \
+                    b.title AS broadcast_title, u.full_name AS inviter_name \
+             FROM cohost_invitations i \
+             JOIN broadcasts b ON b.id = i.broadcast_id \
+             JOIN users u ON u.id = i.inviter_id \
+             WHERE i.invitee_id = $1 AND i.status = 'pending' \
+               AND b.deleted_at IS NULL AND b.end_time IS NULL \
+             ORDER BY i.created_at DESC",
+        )
+        .bind(invitee_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| database("list_pending_invitations", e))
     }
 
     async fn respond_invitation(
@@ -417,23 +499,6 @@ impl BroadcastRepo for PgBroadcastRepo {
         .map_err(|e| database("mark_scheduled_notified", e))?;
 
         Ok(result.rows_affected() > 0)
-    }
-
-    async fn set_abandoned_since(
-        &self,
-        id: Uuid,
-        since: Option<OffsetDateTime>,
-    ) -> Result<(), MenoError> {
-        sqlx::query(
-            "UPDATE broadcasts SET abandoned_since = $2 \
-             WHERE id = $1 AND status = 'active' AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .bind(since)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| database("set_abandoned_since", e))
     }
 
     async fn mark_ended(
@@ -516,6 +581,17 @@ impl BroadcastRepo for PgBroadcastRepo {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| database("live_participant_count", e))
+    }
+
+    async fn present_participant_ids(&self, broadcast_id: Uuid) -> Result<Vec<Uuid>, MenoError> {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT participant_id FROM broadcast_participants \
+             WHERE broadcast_id = $1 AND left_at IS NULL",
+        )
+        .bind(broadcast_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| database("present_participant_ids", e))
     }
 
     async fn join(&self, request: JoinRequest) -> Result<JoinOutcome, MenoError> {
@@ -754,6 +830,88 @@ impl BroadcastRepo for PgBroadcastRepo {
             .await
             .map_err(|e| database("commit_set_cohosts", e))?;
         Ok(rows)
+    }
+
+    async fn add_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        let result = sqlx::query(
+            "INSERT INTO broadcast_bookmarks (user_id, broadcast_id, saved_at) \
+             VALUES ($1, $2, now()) \
+             ON CONFLICT (user_id, broadcast_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(broadcast_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| database("add_bookmark", e))?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn remove_bookmark(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        let result =
+            sqlx::query("DELETE FROM broadcast_bookmarks WHERE user_id = $1 AND broadcast_id = $2")
+                .bind(user_id)
+                .bind(broadcast_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| database("remove_bookmark", e))?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn is_bookmarked(&self, user_id: Uuid, broadcast_id: Uuid) -> Result<bool, MenoError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM broadcast_bookmarks \
+             WHERE user_id = $1 AND broadcast_id = $2)",
+        )
+        .bind(user_id)
+        .bind(broadcast_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| database("is_bookmarked", e))
+    }
+
+    async fn list_bookmarks(
+        &self,
+        filter: BookmarkFilter,
+    ) -> Result<Vec<BookmarkedBroadcast>, MenoError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            broadcast: Broadcast,
+            saved_at: OffsetDateTime,
+        }
+
+        // `$2` is the cursor's timestamp, and a null one means "first page":
+        // the row comparison then has a null operand, which is never true, so
+        // the `IS NULL` arm is what admits every row. One statement rather than
+        // two, so the page and its boundary cannot drift apart.
+        let rows = sqlx::query_as::<_, Row>(statement(&format!(
+            "SELECT {}, bm.saved_at \
+             FROM broadcast_bookmarks bm \
+             JOIN broadcasts b ON b.id = bm.broadcast_id \
+             WHERE bm.user_id = $1 AND b.deleted_at IS NULL \
+               AND ($2::timestamptz IS NULL \
+                    OR (bm.saved_at, bm.broadcast_id) < ($2, $3)) \
+             ORDER BY bm.saved_at DESC, bm.broadcast_id DESC \
+             LIMIT $4",
+            qualified_columns("b"),
+        )))
+        .bind(filter.user_id)
+        .bind(filter.cursor.map(|(saved_at, _)| saved_at))
+        .bind(filter.cursor.map(|(_, id)| id))
+        .bind(filter.limit_plus_one)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| database("list_bookmarks", e))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| BookmarkedBroadcast {
+                broadcast: row.broadcast,
+                saved_at: row.saved_at,
+            })
+            .collect())
     }
 
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, MenoError> {

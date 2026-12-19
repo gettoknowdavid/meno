@@ -80,6 +80,31 @@ abstract class BroadcastListItemDto with _$BroadcastListItemDto {
       _$BroadcastListItemDtoFromJson(json);
 }
 
+/// One row of `GET /broadcasts/bookmarks`.
+///
+/// The bookmarks page is ordered by when the account saved each broadcast and
+/// states that instant as `savedAt`; the ordinary feed does not. A pair rather
+/// than a second nullable field on [BroadcastSummary], because a summary that
+/// carried a save date it never has would invite code that reads it.
+final class BookmarkedBroadcast {
+  const new({required this.summary, this.savedAt});
+
+  /// Decodes one item; `savedAt` is RFC 3339 or absent.
+  factory fromJson(Map<String, dynamic> json) => BookmarkedBroadcast(
+    summary: BroadcastListItemDto.fromJson(json).toDomain,
+    savedAt: switch (json['savedAt']) {
+      final String raw => parseRfc3339(raw),
+      _ => null,
+    },
+  );
+
+  /// The broadcast, in the shape a card already draws.
+  final BroadcastSummary summary;
+
+  /// When this account saved it, when the API stated one.
+  final DateTime? savedAt;
+}
+
 /// `BroadcastSessionResponse` in `apps/api/src/modules/broadcast/dto.rs`.
 ///
 /// What `POST /broadcasts/{id}/live`, `/join`, `/resume` and `/token` answer
@@ -399,6 +424,8 @@ final class CohostInvitationDto {
     required this.broadcastId,
     required this.status,
     this.invitee,
+    this.inviterName,
+    this.broadcastTitle,
     this.createdAt,
   });
 
@@ -412,6 +439,8 @@ final class CohostInvitationDto {
       invitee: invitee is Map<String, dynamic>
           ? UserSummaryDto.fromJson(invitee)
           : null,
+      inviterName: json['inviterName'] as String?,
+      broadcastTitle: json['broadcastTitle'] as String?,
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? ''),
     );
   }
@@ -427,6 +456,12 @@ final class CohostInvitationDto {
 
   /// Who was invited.
   final UserSummaryDto? invitee;
+
+  /// Who sent it, on the read that lists the caller's pending invitations.
+  final String? inviterName;
+
+  /// The broadcast's title, on that same read.
+  final String? broadcastTitle;
 
   /// When it was issued.
   final DateTime? createdAt;
@@ -462,6 +497,8 @@ extension CohostInvitationDtoX on CohostInvitationDto {
   CohostInvitation get toDomain => CohostInvitation(
     id: _wireId(id),
     broadcastId: _wireId(broadcastId),
+    inviterName: inviterName,
+    broadcastTitle: broadcastTitle,
     status: InvitationStatus.fromWire(status),
     createdAt: createdAt,
   );

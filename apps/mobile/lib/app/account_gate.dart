@@ -55,12 +55,18 @@ class AccountGate extends WatchingWidget {
 /// (Step 26). A read that fails here is logged by the manager: nobody asked
 /// for it, so it raises nothing.
 ///
-/// It is also where a recovered room is handed back. `ActiveBroadcastManager`
-/// re-enters the broadcast the last process was in — as host or as listener —
-/// but re-entering is not the same as being there: without a destination the
-/// app would come back from a crash to Home, with a live session nobody can
-/// see. So the one signal that recovery published becomes one navigation, and
-/// the transition page decides what that phase calls for.
+/// It is also where a recovered room is started and handed back.
+///
+/// `ActiveBroadcastManager.recover()` re-enters the broadcast the last process
+/// was in — as host or as listener — but re-entering is not the same as being
+/// there: without a destination the app would come back from a crash to Home,
+/// with a live session nobody can see. So this subtree is both ends of that:
+/// it asks for the recovery on its first frame, and the one signal the
+/// recovery publishes becomes one navigation. It is started here rather than
+/// while the account was being registered because this is the first moment the
+/// account's own credential is settled and the router exists to be navigated —
+/// a recovery asked for earlier goes out during the launch and can be refused
+/// for a session that is about to be valid.
 class _AccountScopeHost extends StatefulWidget {
   const new({required this.child, super.key});
 
@@ -97,6 +103,11 @@ class _AccountScopeHostState extends State<_AccountScopeHost> {
         : null;
     _live?.recovery.addListener(_onRecovered);
 
+    // Asked for after `ready`, so the request carries the credential this
+    // activation just committed. It reads the store and is a no-op unless a
+    // previous process left a room behind.
+    unawaited(_live?.recover() ?? Future<void>.value());
+
     // Recovery may have finished before this widget was built — the account
     // becomes ready first — so the signal is read once here as well.
     _onRecovered();
@@ -117,9 +128,9 @@ class _AccountScopeHostState extends State<_AccountScopeHost> {
     // built, and a push before then has nothing to push onto.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !di.isRegistered<GoRouter>()) return;
-      // The transition page is the destination: going there again would stack a
-      // second copy of the room's entry over the one being shown.
-      if (di<GoRouter>().state.uri.path == MRoutes.liveSessionInit) return;
+      // The room is already on screen, or the transition page is: pushing
+      // either again would stack a second copy over the one being shown.
+      if (MRoutes.isInLiveSession(di<GoRouter>().state.uri.path)) return;
       unawaited(di<GoRouter>().push<void>(MRoutes.liveSessionInit));
     });
   }

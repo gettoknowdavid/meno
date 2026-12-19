@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_it/flutter_it.dart';
 import 'package:meno_mobile/_core/_core.dart';
@@ -45,20 +46,28 @@ final class BundledTranslation {
 }
 
 /// What this build bundles, in the order seeding runs.
+///
+/// The payloads are named `.seed`, not `.json.gz`, and that is not cosmetic:
+/// Android's asset packaging (aapt) strips a trailing `.gz` and inflates the
+/// stream, so an asset declared as `kjv.json.gz` lands in the APK as
+/// `kjv.json` while `AssetManifest.bin` — and this app — still asks for the
+/// `.gz` name. The load then fails on the device with "Unable to load asset".
+/// A name aapt leaves alone keeps the file and the manifest in agreement; the
+/// bytes themselves stay gzip-compressed, which [decodeSeedPayload] inflates.
 const List<BundledTranslation> bundledTranslations = [
   BundledTranslation(
     code: 'kjv',
-    asset: 'assets/bible/kjv.json.gz',
+    asset: 'assets/bible/kjv.seed',
     version: 1,
   ),
   BundledTranslation(
     code: 'web',
-    asset: 'assets/bible/web.json.gz',
+    asset: 'assets/bible/web.seed',
     version: 1,
   ),
   BundledTranslation(
     code: 'asv',
-    asset: 'assets/bible/asv.json.gz',
+    asset: 'assets/bible/asv.seed',
     version: 1,
   ),
 ];
@@ -76,20 +85,22 @@ const List<BundledTranslation> bundledTranslations = [
 ///
 /// # When it runs
 ///
-/// On every launch, in the background, without anybody signed in:
+/// The first time anything needs scripture, in the background, without anybody
+/// signed in:
 ///
 /// * It is device data, not account data — a verse carries no owner — so it
 ///   lives outside the account scope and is not repeated per account.
 /// * It never blocks startup. `app.dart` waits on `di.allReady()` before the
-///   first frame and this is deliberately not part of that chain; it is started
-///   from `bootstrap()` and awaited by nobody.
+///   first frame and this is deliberately not part of that chain; `main.dart`
+///   starts the run from [startBibleSeeding] immediately after `runApp`, and
+///   nobody awaits it there.
 /// * It is idempotent. [BibleSeedRow] says what is already there, the verse key
 ///   makes every write a replace, and a crash or a container reset simply means
 ///   the next call finishes the job.
 ///
 /// [ensureSeeded] is also the await point for anything that needs the verses:
 /// it returns immediately when the device is already current.
-final class BibleSeedService {
+final class BibleSeedService implements Disposable {
   new({AssetBundle? bundle, List<BundledTranslation>? translations})
     : _bundle = bundle ?? rootBundle,
       _translations = translations ?? bundledTranslations;
@@ -104,6 +115,21 @@ final class BibleSeedService {
 
   /// The run in flight, so two callers do one seed rather than two.
   Future<void>? _running;
+
+  /// Whether this launch wrote scripture the device did not already hold.
+  ///
+  /// One shot, and only ever set for a run that actually seeded: the home page
+  /// turns it into its "downloaded" notice and clears it through
+  /// [acknowledgeDownloaded]. Keeping it a flag rather than an event is what
+  /// lets a notice still appear when the run finished while the sign-in screen
+  /// was up, and never appear twice.
+  final ValueNotifier<bool> freshlySeeded = ValueNotifier<bool>(false);
+
+  /// Marks the notice as shown, so it is not repeated.
+  void acknowledgeDownloaded() => freshlySeeded.value = false;
+
+  @override
+  void onDispose() => freshlySeeded.dispose();
 
   /// Brings the store up to date with the bundled translations.
   ///
@@ -136,9 +162,13 @@ final class BibleSeedService {
       return;
     }
 
+    var wroteAnything = false;
+
     for (final translation in _translations) {
       try {
-        await _seedTranslation(database, translation, logger);
+        if (await _seedTranslation(database, translation, logger)) {
+          wroteAnything = true;
+        }
       } on Object catch (error, stackTrace) {
         // One bad translation does not stop the others, and a store that was
         // closed underneath this run (a container reset) is retried
@@ -151,50 +181,130 @@ final class BibleSeedService {
         );
       }
     }
+
+    if (wroteAnything) freshlySeeded.value = true;
   }
 
-  Future<void> _seedTranslation(
+  /// Seeds a translation from a payload already on the device.
+  ///
+  /// This is the offline path. `BibleDownloadService` downloads a payload,
+  /// verifies its length and SHA-256 against the catalogue and caches it, and a
+  /// device that still holds that file seeds from it without a network — after
+  /// a store reset, or on a flight. The ledger decides whether there is
+  /// anything to do, so a version the store already holds is skipped here too.
+  ///
+  /// Returns whether rows were written. A payload that cannot be read is logged
+  /// and reported as not written, never as an empty translation.
+  Future<bool> seedFromCache({
+    required String code,
+    required int version,
+    required File file,
+  }) async {
+    final logger = di<MenoLogger>();
+
+    final Database database;
+    try {
+      database = await _resolveDatabase();
+    } on Object catch (error, stackTrace) {
+      logger.w(
+        'Bible seeding skipped: the store is not available',
+        tag: MenoLogTag.lifecycle.label,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
+
+    try {
+      return await _writeTranslation(
+        database: database,
+        code: code,
+        version: version,
+        logger: logger,
+        loadBytes: file.readAsBytes,
+      );
+    } on Object catch (error, stackTrace) {
+      logger.e(
+        'Bible seeding failed for $code',
+        tag: MenoLogTag.lifecycle.label,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
+  }
+
+  /// Seeds one bundled translation.
+  ///
+  /// Returns whether rows were written, which is what tells the app that this
+  /// launch has scripture worth announcing.
+  Future<bool> _seedTranslation(
     Database database,
     BundledTranslation translation,
     MenoLogger logger,
-  ) async {
-    final code = translation.code;
+  ) {
+    return _writeTranslation(
+      database: database,
+      code: translation.code,
+      version: translation.version,
+      logger: logger,
+      loadBytes: () => _loadAssetBytes(translation.asset),
+    );
+  }
+
+  /// Writes one translation from payload bytes, unless the store is current.
+  ///
+  /// The bytes come from a bundled asset or from a cached download; nothing
+  /// below knows which, because the payload format is the same and the ledger
+  /// is the only thing that decides whether to write.
+  Future<bool> _writeTranslation({
+    required Database database,
+    required String code,
+    required int version,
+    required MenoLogger logger,
+    required Future<Uint8List> Function() loadBytes,
+  }) async {
     final ledger = _ledgerFor(database, code);
 
     if (ledger != null &&
-        ledger.seedVersion >= translation.version &&
+        ledger.seedVersion >= version &&
         ledger.verseCount == _storedVerseCount(database, code)) {
-      return;
+      return false;
     }
 
-    final payload = await _loadPayload(translation.asset);
+    final bytes = await loadBytes();
+
+    // Off the UI isolate for the same reason as the asset path: gunzipping and
+    // parsing a few megabytes of JSON is the most expensive thing here, and it
+    // happens while somebody may be signing in.
+    final payload = await Isolate.run(() => decodeSeedPayload(bytes));
 
     final format = payload['format'];
     if (format != _supportedSeedFormat) {
       logger.w(
-        'Skipped ${translation.code}: asset format $format is not '
+        'Skipped $code: payload format $format is not '
         '$_supportedSeedFormat',
         tag: MenoLogTag.lifecycle.label,
       );
-      return;
+      return false;
     }
 
-    final assetCode = payload['code'] as String?;
-    if (assetCode != code) {
+    final payloadCode = payload['code'] as String?;
+    if (payloadCode != code) {
       logger.w(
-        'Skipped ${translation.code}: the asset names itself "$assetCode"',
+        'Skipped $code: the payload names itself "$payloadCode"',
         tag: MenoLogTag.lifecycle.label,
       );
-      return;
+      return false;
     }
 
     final verses = payload['verses'] as List<dynamic>;
     if (verses.isEmpty) {
       logger.w(
-        'Skipped $code: the asset holds no verses',
+        'Skipped $code: the payload holds no verses',
         tag: MenoLogTag.lifecycle.label,
       );
-      return;
+      return false;
     }
 
     final bookNames = _bookNames(payload);
@@ -225,7 +335,7 @@ final class BibleSeedService {
           code: code,
           versionRow: versionRow,
           verseCount: written,
-          version: translation.version,
+          version: version,
           replaceExisting: replaceExisting,
           isLastBatch: isLastBatch,
         ),
@@ -234,13 +344,14 @@ final class BibleSeedService {
     }
 
     logger.i('Seeded $code ($written verses)', tag: MenoLogTag.lifecycle.label);
+    return true;
   }
 
   /// The store to seed into.
   ///
   /// The app registers it as an async singleton because opening it awaits the
   /// documents directory, so this runs before that opening may have finished
-  /// (it is started from `bootstrap`, not from a dependency chain). A test
+  /// (it is started from `startApp`, not from a dependency chain). A test
   /// registers a plain singleton and gets it immediately.
   Future<Database> _resolveDatabase() {
     if (di.isRegistered<Database>()) {
@@ -305,18 +416,13 @@ final class BibleSeedService {
     };
   }
 
-  /// Loads and decodes one bundled asset.
-  Future<Map<String, dynamic>> _loadPayload(String asset) async {
+  /// The bytes of one bundled asset.
+  ///
+  /// Decoding happens in [_writeTranslation], which is where the cached path
+  /// joins this one.
+  Future<Uint8List> _loadAssetBytes(String asset) async {
     final data = await _bundle.load(asset);
-    final bytes = data.buffer.asUint8List(
-      data.offsetInBytes,
-      data.lengthInBytes,
-    );
-
-    // Off the UI isolate: gunzipping and parsing a few megabytes of JSON is the
-    // most expensive thing this service does, and it happens while somebody is
-    // signing in.
-    return await Isolate.run(() => decodeSeedPayload(bytes));
+    return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
   }
 }
 
@@ -390,3 +496,15 @@ void _writeSeedBatch(Store store, _SeedBatch batch) {
 /// Top-level and synchronous so it can be handed to [Isolate.run].
 Map<String, dynamic> decodeSeedPayload(Uint8List bytes) =>
     jsonDecode(utf8.decode(gzip.decode(bytes))) as Map<String, dynamic>;
+
+/// Starts this launch's seed run without waiting for it.
+///
+/// Called from `main()` and `main_dev()` right after `runApp`, for two reasons:
+/// the first frame is requested before several megabytes are parsed and ~93k
+/// rows are written, and the run happens on a cold start whether or not anybody
+/// signs in — the seeding is the device's, not an account's. Resolving the
+/// service creates it; [BibleSeedService.ensureSeeded] is idempotent, so the
+/// reader and the translations list asking later join this same run.
+void startBibleSeeding() {
+  unawaited(di<BibleSeedService>().ensureSeeded());
+}

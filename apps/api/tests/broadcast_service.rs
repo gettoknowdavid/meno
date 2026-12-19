@@ -1304,6 +1304,56 @@ async fn declining_an_invitation_leaves_the_roster_alone() {
 }
 
 #[tokio::test]
+async fn pending_invitations_are_listed_only_for_their_invitee() {
+    let (svc, repo, _events, _notices) = service_with_notices();
+    seed(&repo);
+    let created = svc
+        .create(create_request(), user(1, "Ada Lovelace"))
+        .await
+        .expect("create");
+    let invitation = svc
+        .add_cohost(
+            created.id,
+            dto::AddCohostRequest {
+                cohost: user(2, "Grace Hopper").id,
+            },
+            &user(1, "Ada Lovelace"),
+        )
+        .await
+        .expect("invite");
+
+    let pending = svc
+        .pending_cohost_invitations(&user(2, "Grace Hopper"))
+        .await
+        .expect("the read runs");
+
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, invitation.id);
+    assert_eq!(pending[0].broadcast_id, created.id);
+    assert_eq!(pending[0].broadcast_title, "Ada's show");
+    assert_eq!(pending[0].inviter_name, "Ada Lovelace");
+    assert_eq!(pending[0].status, "pending");
+    assert!(
+        svc.pending_cohost_invitations(&user(3, "Adam Smith"))
+            .await
+            .expect("the read runs")
+            .is_empty(),
+        "an invitation names one invitee"
+    );
+
+    svc.decline_cohost_invitation(created.id, invitation.id, &user(2, "Grace Hopper"))
+        .await
+        .expect("decline");
+    assert!(
+        svc.pending_cohost_invitations(&user(2, "Grace Hopper"))
+            .await
+            .expect("after decline")
+            .is_empty(),
+        "an answered invitation is no longer pending"
+    );
+}
+
+#[tokio::test]
 async fn a_due_scheduled_broadcast_is_reminded_once_and_does_not_go_live() {
     let (svc, repo, _events, notices) = service_with_notices();
     seed(&repo);
@@ -1645,6 +1695,43 @@ async fn ending_announces_the_ending_and_the_home_change() {
 }
 
 #[tokio::test]
+async fn ending_reaches_a_participant_the_media_server_does_not_report() {
+    // The report behind this test: a broadcast ended and its participants' sockets saw
+    // `homeInvalidated` but never `endedBroadcast`. Recipients used to be the creator,
+    // the current cohosts and whoever LiveKit listed — so an account that joined over
+    // HTTP but whose media client was never in the room (a build without a room server,
+    // a media outage, a socket-only test client) was addressed by nothing.
+    let (svc, repo, media, events) = service_with_events();
+    seed(&repo);
+    let created = svc
+        .create(create_request(), user(1, "Ada Lovelace"))
+        .await
+        .expect("create");
+    svc.go_live(created.id, &user(1, "Ada Lovelace"))
+        .await
+        .expect("go live");
+    svc.join(created.id, &user(2, "Grace Hopper"))
+        .await
+        .expect("join");
+
+    // The media server reports an empty room: the exact case the old list missed.
+    media.set_room_participants(created.id, &[]);
+
+    svc.end(created.id, &user(1, "Ada Lovelace"))
+        .await
+        .expect("end");
+
+    let announced = events.ended_events();
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].reason, EndReason::Normal);
+    assert_eq!(
+        announced[0].recipients,
+        [user(1, "Ada Lovelace").id, user(2, "Grace Hopper").id],
+        "the roster is the audience, whether or not the media server agrees"
+    );
+}
+
+#[tokio::test]
 async fn deleting_and_editing_a_broadcast_invalidate_the_home_screens() {
     let (svc, repo, _, events) = service_with_events();
     seed(&repo);
@@ -1955,6 +2042,130 @@ async fn going_live_and_ending_produce_the_two_inbox_rows() {
         ended[0].2.contains(&user(1, "Ada Lovelace").id),
         "the host is in the room that is told"
     );
+}
+
+#[tokio::test]
+async fn bookmarking_belongs_to_the_account_and_the_page_orders_by_save_time() {
+    let (svc, repo, _) = service();
+    seed(&repo);
+
+    let ada = user(1, "Ada Lovelace");
+    let grace = user(2, "Grace Hopper");
+    let first = svc
+        .create(create_request(), ada.clone())
+        .await
+        .expect("create");
+    let second = svc
+        .create(second_request(), ada.clone())
+        .await
+        .expect("create");
+
+    repo.set_clock(
+        time::OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("a plausible instant"),
+    );
+    svc.bookmark(first.id, &grace)
+        .await
+        .expect("bookmark first");
+    repo.set_clock(
+        time::OffsetDateTime::from_unix_timestamp(1_700_000_100).expect("a plausible instant"),
+    );
+    svc.bookmark(second.id, &grace)
+        .await
+        .expect("bookmark second");
+
+    // The table is the record: both the write's answer and the next read agree.
+    let saved = svc
+        .get(first.id, Some(&grace))
+        .await
+        .expect("the detail reads");
+    assert!(saved.is_bookmarked);
+    assert!(
+        !svc.get(first.id, Some(&ada))
+            .await
+            .expect("the detail reads")
+            .is_bookmarked,
+        "a bookmark belongs to the account, never to the creator"
+    );
+
+    let page = svc
+        .bookmarks(&dto::BroadcastQuery::default(), &grace)
+        .await
+        .expect("the page reads");
+    assert_eq!(page.data.len(), 2);
+    assert_eq!(page.data[0].id, second.id, "the newest save comes first");
+    assert!(
+        page.data[0].saved_at.is_some(),
+        "the page states when it saved"
+    );
+    assert!(!page.has_next_page);
+    assert!(
+        svc.bookmarks(&dto::BroadcastQuery::default(), &ada)
+            .await
+            .expect("the page reads")
+            .data
+            .is_empty(),
+        "another account's list is not this one"
+    );
+}
+
+#[tokio::test]
+async fn bookmarking_twice_leaves_one_row_and_removing_twice_is_a_success() {
+    let (svc, repo, _) = service();
+    seed(&repo);
+
+    let ada = user(1, "Ada Lovelace");
+    let created = svc
+        .create(create_request(), ada.clone())
+        .await
+        .expect("create");
+
+    svc.bookmark(created.id, &ada).await.expect("bookmark");
+    let again = svc
+        .bookmark(created.id, &ada)
+        .await
+        .expect("a repeated press is answered, not refused");
+    assert!(again.is_bookmarked);
+    assert_eq!(
+        svc.bookmarks(&dto::BroadcastQuery::default(), &ada)
+            .await
+            .expect("the page reads")
+            .data
+            .len(),
+        1,
+        "the upsert leaves one row"
+    );
+
+    svc.remove_bookmark(created.id, &ada).await.expect("remove");
+    svc.remove_bookmark(created.id, &ada)
+        .await
+        .expect("removing one that is not there is a success");
+
+    assert!(
+        !svc.get(created.id, Some(&ada))
+            .await
+            .expect("the detail reads")
+            .is_bookmarked
+    );
+    assert!(
+        svc.bookmarks(&dto::BroadcastQuery::default(), &ada)
+            .await
+            .expect("the page reads")
+            .data
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bookmarking_an_unknown_broadcast_is_a_404() {
+    let (svc, repo, _) = service();
+    seed(&repo);
+
+    let error = svc
+        .bookmark(Uuid::from_u128(0xfeed), &user(1, "Ada Lovelace"))
+        .await
+        .expect_err("there is no broadcast to keep");
+
+    assert_eq!(to_body(&error).http_status, 404);
 }
 
 #[tokio::test]

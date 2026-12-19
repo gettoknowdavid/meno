@@ -70,11 +70,37 @@ final class AuthHttpService {
     );
   }
 
+  /// `POST /auth/change-password` — rewrites the password after checking the old
+  /// one.
+  ///
+  /// Guarded. Success ends every session the account has, this device
+  /// included: the API answers with no token pair, so the caller signs in again
+  /// with the new password.
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) {
+    return _client.postUnit(
+      '/auth/change-password',
+      data: {
+        'current_password': currentPassword,
+        'new_password': newPassword,
+      },
+    );
+  }
+
   /// `POST /auth/logout-all` — ends every session for the account.
   ///
   /// Guarded: it reads the caller's identity from the request, which is what
   /// makes "all" mean "all of mine".
   Future<void> logOutEverywhere() => _client.postUnit('/auth/logout-all');
+
+  /// `DELETE /users/me` — closes every session and soft-deletes the account.
+  ///
+  /// Guarded, and mounted at the root rather than under `/auth`: the caller's
+  /// identity is the account being deleted. Success means every token the
+  /// account held has been revoked, so there is nothing left to sign out of.
+  Future<void> deleteAccount() => _client.deleteUnit('/users/me');
 
   /// `GET /auth/sessions` — the account's signed-in devices.
   Future<List<SessionInfo>> sessions() {

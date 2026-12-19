@@ -1,0 +1,17 @@
+.git
+.cargo
+target
+tmp
+apps/mobile
+apps/api/tests
+fixtures
+native_libs
+samples
+tools
+docs
+.github
+.agents
+.cloud-attachments
+.freebuff
+.env
+**/.env

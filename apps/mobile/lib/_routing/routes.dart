@@ -131,7 +131,12 @@ final class MRoutes {
   static const String settings = '/settings';
   static const String notificationSettings = '/settings/notifications';
   static const String securitySettings = '/settings/security';
+  static const String faqs = '/settings/faqs';
   static const String about = '/settings/about';
+  static const String privacyPolicy = '/settings/about/privacy';
+  static const String termsOfUse = '/settings/about/terms';
+  static const String bibleTranslations = '/settings/bible/translations';
+  static const String bibleCredits = '/settings/bible/credits';
 
   static const String broadcasts = '/broadcasts';
   static const String webCreateBroadcast = '/web/broadcast/create';
@@ -176,6 +181,21 @@ final class MRoutes {
   static const String liveBible = '/live-bible';
   static const String liveNotes = '/live-notes';
   static const String liveFolders = '/live-folders';
+
+  /// Whether [location] is one of the room's own screens, or a page pushed
+  /// over one of them.
+  ///
+  /// The room is a shell with a branch per tab, so "is the app already in the
+  /// room?" is a question about any of them — a window that returns while the
+  /// chat tab is in front must not push the broadcast tab over it.
+  static bool isInLiveSession(String location) => const [
+    liveSessionInit,
+    liveBroadcast,
+    liveChat,
+    liveBible,
+    liveNotes,
+    liveFolders,
+  ].any((path) => location == path || location.startsWith('$path/'));
 
   /// A note opened over the live notes tab.
   static String liveNoteEditor([String noteId = 'new']) {

@@ -1,11 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter_it/flutter_it.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:meno_mobile/_core/_core.dart';
 import 'package:meno_mobile/_routing/_routing.dart';
 import 'package:meno_mobile/_shared/_shared.dart';
-import 'package:meno_mobile/_shared/services/permission_prompts.dart';
 import 'package:meno_mobile/features/broadcast/broadcast.dart';
 import 'package:meno_mobile/features/profile/model/_model.dart';
 import 'package:meno_ui/meno_ui.dart';
@@ -83,7 +83,36 @@ class _BroadcastEditorPageState extends State<BroadcastEditorPage> {
     // failure, so a chain that stops half-way leaves the form on screen.
     registerHandler<BroadcastEditorManager, void>(
       select: (manager) => manager.createBroadcast,
-      handler: (context, _, _) => manager.startBroadcast.run(),
+      handler: (context, _, _) async {
+        if (!manager.isScheduled) {
+          manager.startBroadcast.run();
+          return;
+        }
+
+        // A scheduled creation stops after the row and the cover exist. The
+        // host starts the room themselves when the time comes, so going live
+        // here would defeat the schedule.
+        final broadcastId = manager.createdBroadcastId;
+        await manager.finishScheduledCreation();
+
+        // A creation does not invalidate the home sections on the server — only
+        // going live does — so the banner that offers this schedule its three
+        // actions is told here, where the row was just made.
+        if (di.isRegistered<ScheduledBroadcastManager>()) {
+          di<ScheduledBroadcastManager>().refresh.run();
+        }
+
+        if (!context.mounted) return;
+
+        manager.resetForm.run();
+        context.showSuccessToast('Broadcast scheduled');
+
+        if (broadcastId != null && broadcastId.isValid) {
+          context.replace(MRoutes.preStreamRoute(broadcastId));
+        } else {
+          context.pop();
+        }
+      },
     );
 
     registerHandler<BroadcastEditorManager, void>(
@@ -311,13 +340,17 @@ class _EditorFormWidget extends WatchingWidget {
           Spaces.verticalXLarge,
           const CoHostSection(),
           Spaces.verticalXLarge,
+          const ScheduleField(key: Key('broadcastForm_scheduleField')),
+          Spaces.verticalXLarge,
           _BroadcastEditorListTile(
             leadingText: 'Remaining time today',
             subtitleText: 'Your daily broadcast time will reset in 24hrs',
             trailing: MText('0hr 30min', style: textTheme.captionRegular),
           ),
-          Spaces.verticalXLarge,
-          const RecordToggleSwitchField(),
+          if (FeatureFlags.recording) ...[
+            Spaces.verticalXLarge,
+            const RecordToggleSwitchField(),
+          ],
           Spaces.verticalXLarge,
         ],
       ),
@@ -367,7 +400,7 @@ class _AvatarField extends WatchingWidget {
               'JPG or PNG accepted. Max size 10mb.',
               maxLines: 2,
               style: textTheme.microRegular,
-              textAlign: TextAlign.center,
+              textAlign: .center,
             ),
           ),
         ),
@@ -522,6 +555,92 @@ class _CohostChip extends StatelessWidget {
   }
 }
 
+/// Chooses an optional future start for this broadcast.
+///
+/// Off means the form goes live on the next press. On asks for a date and then
+/// a time, and the two pickers are separate because that is the platform's own
+/// interaction: one control for both would be a custom calendar to maintain.
+class ScheduleField extends WatchingWidget {
+  const new({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = di<BroadcastEditorManager>();
+
+    final start = watchValue<BroadcastEditorManager, DateTime?>(
+      (m) => m.startTime,
+    );
+    final zone = watchValue<BroadcastEditorManager, String?>((m) => m.timeZone);
+    final isLoading = watchValue<BroadcastEditorManager, bool>(
+      (m) => m.isRunning,
+    );
+
+    final local = start?.toLocal();
+    final when = local == null
+        ? 'Go live now, or choose a later time'
+        : '${DateFormat("EEE, MMM d 'at' h:mm a").format(local)}'
+              '${zone == null ? '' : ' · $zone'}';
+
+    return _BroadcastEditorListTile(
+      leadingText: 'Schedule for later',
+      subtitleText: when,
+      // Tapping the row re-opens the pickers once a time is chosen. The switch
+      // alone made editing a one-way trip — off, then on again — which is a
+      // strange way to ask for a different time.
+      onTap: isLoading || local == null
+          ? null
+          : () => unawaited(_pick(context, manager)),
+      trailing: Row(
+        mainAxisSize: .min,
+        children: [
+          if (local != null)
+            const Padding(
+              padding: .only(right: Insets.sm),
+              child: Tooltip(
+                message: 'Change the scheduled time',
+                child: Icon(MIcons.edit_02, size: 16),
+              ),
+            ),
+          SizedBox(
+            width: 48,
+            child: Switch(
+              value: local != null,
+              onChanged: isLoading
+                  ? null
+                  : (enabled) {
+                      if (!enabled) {
+                        manager.clearSchedule();
+                        return;
+                      }
+                      unawaited(_pick(context, manager));
+                    },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Asks for a date and a time, then records the instant in UTC.
+  ///
+  /// The picker answers local wall-clock values; the manager converts the
+  /// choice to the instant it names, which is what the API stores. The same
+  /// helper is behind the banner's Reschedule action, so the two cannot drift
+  /// about which zone a selection belongs to.
+  Future<void> _pick(
+    BuildContext context,
+    BroadcastEditorManager manager,
+  ) async {
+    final choice = await pickBroadcastStart(
+      context,
+      initial: manager.startTime.value,
+    );
+    if (choice == null) return;
+
+    manager.scheduleAt(choice.start, zone: choice.zone);
+  }
+}
+
 class RecordToggleSwitchField extends WatchingWidget {
   const new({super.key});
 
@@ -566,12 +685,23 @@ class StartBroadcastButton extends WatchingWidget {
       (m) => m.step,
     );
 
-    final buttonLabel = switch (step) {
-      .none => 'Start Broadcast',
-      .created => 'Continue & Start',
-      .started => 'Finalize Broadcast',
-      .saved => 'Start Broadcast',
-    };
+    final selectedStart = watchValue<BroadcastEditorManager, DateTime?>(
+      (m) => m.startTime,
+    );
+    final isScheduled = selectedStart != null;
+
+    final buttonLabel = isScheduled
+        ? switch (step) {
+            .none => 'Schedule Broadcast',
+            .created || .saved => 'Continue & Schedule',
+            .started => 'Finalize Schedule',
+          }
+        : switch (step) {
+            .none => 'Start Broadcast',
+            .created => 'Continue & Start',
+            .started => 'Finalize Broadcast',
+            .saved => 'Start Broadcast',
+          };
 
     return Container(
       height: 77,
@@ -589,10 +719,17 @@ class StartBroadcastButton extends WatchingWidget {
             // that did not finish — the manager writes it in exactly those two
             // cases, so a broadcast that goes live leaves no copy behind.
             onPressed: () async {
-              // The room is entered speaking: a host whose microphone was
-              // refused would go live silent, so it is asked for before the
-              // broadcast exists at all.
-              if (!await PermissionPrompts.broadcast(context)) return;
+              if (!manager.hasFutureStart) {
+                context.showErrorToast('Choose a start time in the future.');
+                return;
+              }
+
+              // A scheduled broadcast does not enter the room now, so it does
+              // not need the microphone yet. An immediate one does: asking
+              // before the row exists is what stops a silent host.
+              if (!isScheduled && !await PermissionPrompts.broadcast(context)) {
+                return;
+              }
               manager.createBroadcast.run(manager.buildDraft());
             },
           ),
@@ -607,18 +744,28 @@ class _BroadcastEditorListTile extends StatelessWidget {
     required this.leadingText,
     required this.subtitleText,
     this.trailing,
+    this.onTap,
   });
 
   final String leadingText;
   final String subtitleText;
   final Widget? trailing;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return MInfoListTile(
+    final tile = MInfoListTile(
       leadingText: leadingText,
       subtitleText: subtitleText,
       trailing: trailing,
+    );
+
+    if (onTap == null) return tile;
+
+    return GestureDetector(
+      behavior: .opaque,
+      onTap: onTap,
+      child: tile,
     );
   }
 }
