@@ -1660,7 +1660,11 @@ impl BroadcastService {
         let mut recipients = vec![row.creator_id];
 
         let cohosts = self.repo.list_cohosts(row.id).await.unwrap_or_default();
-        let present = self.repo.present_participant_ids(row.id).await.unwrap_or_default();
+        let present = self
+            .repo
+            .present_participant_ids(row.id)
+            .await
+            .unwrap_or_default();
         let media = self
             .media
             .room_participants(row.id)
