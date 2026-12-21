@@ -94,14 +94,12 @@ impl PgAuthRepo {
 
 /// Convert a driver error, mapping the one unique violation that is a client error.
 ///
-/// `23505` is Postgres's `unique_violation`. Only the live-email index is mapped: a
-/// violation of another unique constraint (an identity key, a session token) is an
-/// internal failure, not a taken address. Guessing that any `NOT NULL` violation means
-/// "duplicate email" would turn a bug into a misleading 409.
+/// `23505` is Postgres's `unique_violation`. Everything else is an internal failure:
+/// guessing that a `NOT NULL` violation means "duplicate email" would turn a bug into a
+/// misleading 409.
 fn map_error(operation: &'static str, error: sqlx::Error) -> MenoError {
     if let sqlx::Error::Database(db) = &error
         && db.is_unique_violation()
-        && db.constraint() == Some("idx_users_email")
     {
         return error::email_taken();
     }
@@ -278,45 +276,16 @@ impl AuthRepo for PgAuthRepo {
     }
 
     async fn soft_delete(&self, user_id: Uuid) -> Result<bool, MenoError> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| internal("begin_soft_delete_user", e))?;
-
         let updated: Option<Uuid> = sqlx::query_scalar(
             "UPDATE public.users SET deleted_at = now(), updated_at = now() \
              WHERE id = $1 AND deleted_at IS NULL RETURNING id",
         )
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| internal("soft_delete_user", e))?;
 
-        if updated.is_none() {
-            tx.rollback()
-                .await
-                .map_err(|e| internal("rollback_soft_delete_user", e))?;
-            return Ok(false);
-        }
-
-        // The partial unique index on `users.email` releases the address on delete, but
-        // `user_identities` has its own unique key on `(provider_type, provider_user_id)`
-        // and holds the old password hash. Deleting the identity rows in the same
-        // transaction is what actually lets the address register again: leaving them
-        // behind made the next registration fail on that key and surface as
-        // `EMAIL_TAKEN`, even though no live `users` row carried the address.
-        sqlx::query("DELETE FROM public.user_identities WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| internal("delete_user_identities", e))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| internal("commit_soft_delete_user", e))?;
-
-        Ok(true)
+        Ok(updated.is_some())
     }
 
     async fn create_session(&self, new: NewSession) -> Result<AuthSession, MenoError> {

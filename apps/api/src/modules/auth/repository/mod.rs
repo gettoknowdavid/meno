@@ -125,15 +125,12 @@ pub trait AuthRepo: Send + Sync + std::fmt::Debug {
     /// Which providers an account can sign in with.
     async fn list_providers(&self, user_id: Uuid) -> Result<Vec<AuthProvider>, MenoError>;
 
-    /// Soft-delete an account: set `deleted_at`, leaving the row in place, and remove
-    /// its `user_identities` rows.
+    /// Soft-delete an account: set `deleted_at`, leaving the row in place.
     ///
     /// Soft rather than hard because broadcasts, chat messages and notes reference the
     /// user, and the partial unique index on `users.email` deliberately releases the
     /// address on delete. Every read path filters on `deleted_at IS NULL`, which is what
-    /// makes releasing the address safe. The identity rows must go too: their unique key
-    /// on `(provider_type, provider_user_id)` would otherwise keep the address taken and
-    /// the stored password hash alive for an account that no longer exists.
+    /// makes releasing the address safe.
     async fn soft_delete(&self, user_id: Uuid) -> Result<bool, MenoError>;
 
     // ── sessions (plan §4.7 items 1-3) ────────────────────────────────────
