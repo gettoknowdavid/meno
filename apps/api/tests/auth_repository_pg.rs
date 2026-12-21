@@ -208,6 +208,33 @@ async fn a_soft_deleted_user_is_invisible_to_both_lookups(#[allow(unused_variabl
 }
 
 #[sqlx::test(migrations = "../../crates/db/migrations")]
+async fn a_soft_deleted_address_can_register_again(#[allow(unused_variables)] pool: PgPool) {
+    with_pool!(|pool| {
+        let repo = PgAuthRepo::new(RepoDeps { pool });
+
+        let ada = user(&repo, "ada@example.com").await;
+        assert!(repo.soft_delete(ada.id).await.expect("the delete runs"));
+
+        // The partial unique index on `users.email` releases the address, but the
+        // identity row is what actually blocked the re-registration: its unique key on
+        // `(provider_type, provider_user_id)` still carried the deleted account's email
+        // and surfaced as `EMAIL_TAKEN`.
+        let again = repo
+            .create_user(new_user("ada@example.com"))
+            .await
+            .expect("the address is free after a soft delete");
+        assert_ne!(again.id, ada.id, "a new account, not the deleted one");
+        assert!(
+            repo.find_password_hash_by_id(ada.id)
+                .await
+                .expect("the lookup runs")
+                .is_none(),
+            "the deleted account's credential is gone"
+        );
+    });
+}
+
+#[sqlx::test(migrations = "../../crates/db/migrations")]
 async fn a_password_hash_is_reachable_only_by_address(#[allow(unused_variables)] pool: PgPool) {
     with_pool!(|pool| {
         let repo = PgAuthRepo::new(RepoDeps { pool });
